@@ -1,0 +1,19 @@
+{
+    "id":"production_zhuji_001",
+    "name":"炼制筑基丹",
+    "description":"以青灵草、归元青芽和灵石炼制筑基丹，备作筑基用药。目前不可服用。",
+    "missionType":"Production",
+    "missionRank":1,
+    "requiresFacility":true,
+    "requiredFacility":"AlchemyRoom",
+    "isFacilityAction":true,
+    "itemCosts":[
+        {"itemId":"herb_qingling","count":4},
+        {"itemId":"herb_002","count":1},
+        {"itemId":"LingShi_001","count":40}
+    ],
+    "needDays":5,
+    "itemRewards":[{"itemId":"pill_001","count":1}],
+    "requiredIntelligence":0,
+    "nodes":[]
+}

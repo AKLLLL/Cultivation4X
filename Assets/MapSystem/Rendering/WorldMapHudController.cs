@@ -29,10 +29,12 @@ namespace Cultivation4X.WorldMap
         private readonly List<GameObject> infoDynamicItems = new List<GameObject>();
         private GameObject foundingTransition;
         private Button confirmButton;
+        internal bool FoundingTransitionVisible => foundingTransition != null && foundingTransition.activeSelf;
         private int selectedInfoTab;
         private int lastSelectedCellIndex = int.MinValue;
         private int pendingZoneCancellationCell = -1;
         private bool shouldShowMapControls;
+        internal MountainCommandMenu VillageMenu { get; set; }
 
         internal Canvas HudCanvas => hudCanvas;
         internal string HudCanvasName => hudCanvas != null ? hudCanvas.gameObject.name : "null";
@@ -68,13 +70,15 @@ namespace Cultivation4X.WorldMap
             selectionBlocker.SetActive(false);
 
             hudControls = RuntimeUIFactory.Panel(hudCanvas.transform, "MapControls",
-                new Vector2(0.70f, 0f), new Vector2(0.99f, 1f));
+                new Vector2(1f, 0.30f), new Vector2(1f, 0.93f));
             hudControls.GetComponent<Image>().color = new Color(0.022f, 0.047f, 0.038f, 0.90f);
-            hudControls.offsetMin = new Vector2(0f, 12f);
-            hudControls.offsetMax = new Vector2(0f, -64f);
+            hudControls.offsetMin = new Vector2(-390f, 8f);
+            hudControls.offsetMax = new Vector2(-14f, -8f);
             VerticalLayoutGroup controlsLayout = hudControls.GetComponent<VerticalLayoutGroup>();
             controlsLayout.padding = new RectOffset(12, 12, 8, 8);
             controlsLayout.spacing = 4f;
+            controlsLayout.childControlWidth = controlsLayout.childControlHeight = true;
+            controlsLayout.childForceExpandWidth = true;
 
             title = RuntimeUIFactory.Text(hudControls, "世界地图", 25, 38);
             infoTabs = RuntimeUIFactory.CompactTabBar(hudControls, "WorldInfoTabs");
@@ -89,6 +93,9 @@ namespace Cultivation4X.WorldMap
 
             RectTransform detailsContent = RuntimeUIFactory.ScrollContent(hudControls, "MapInfoContent");
             infoContent = detailsContent;
+            VerticalLayoutGroup contentLayout = infoContent.GetComponent<VerticalLayoutGroup>();
+            contentLayout.childControlWidth = true;
+            contentLayout.childForceExpandWidth = true;
             RectTransform detailsScrollRoot = detailsContent.parent.parent as RectTransform;
             LayoutElement detailsAreaLayout = detailsScrollRoot.GetComponent<LayoutElement>();
             detailsAreaLayout.minHeight = 32f;
@@ -112,15 +119,39 @@ namespace Cultivation4X.WorldMap
             rect.anchorMax = Vector2.one;
             rect.offsetMin = rect.offsetMax = Vector2.zero;
             foundingTransition.GetComponent<Image>().color = new Color(0.03f, 0.03f, 0.02f, 0.94f);
-            RuntimeUIFactory.Text(foundingTransition.transform,
+            TMP_Text message = RuntimeUIFactory.Text(foundingTransition.transform,
                 "三名少年来到此处。\n\n他们发现一处废弃洞府。\n\n整理洞府，布下聚灵阵。\n\n宗门初立。",
-                26, 260).alignment = TextAlignmentOptions.Center;
+                26, 260);
+            message.alignment = TextAlignmentOptions.Center;
+            message.rectTransform.anchorMin = new Vector2(0.12f, 0.15f);
+            message.rectTransform.anchorMax = new Vector2(0.88f, 0.85f);
+            message.rectTransform.offsetMin = message.rectTransform.offsetMax = Vector2.zero;
+            foundingTransition.AddComponent<Button>().onClick.AddListener(() => foundingTransition.SetActive(false));
             foundingTransition.SetActive(false);
         }
 
         public void ShowFoundingTransition(bool visible)
         {
-            if (foundingTransition != null) foundingTransition.SetActive(visible);
+            if (foundingTransition == null) return;
+            if (visible && MountainOrders.IsMountain)
+            {
+                var player = PlayerManager.Instance?.playerData;
+                string chiefId = player?.founding?.village?.economy?.chiefId;
+                string chief = chiefId == null ? null : NPCManager.Instance?.GetRuntime(chiefId)?.Character.displayName;
+                string leader = string.IsNullOrEmpty(chief) ? "村长" : "村长" + chief;
+                foundingTransition.GetComponentInChildren<TMP_Text>(true).text =
+                    $"{player?.sectName ?? "村寨"}建成\n\n{leader}带领村民在灵泉旁落寨。";
+            }
+            else if (visible && WorldMapSession.Current?.generationSettings?.IsSectOpening == true)
+            {
+                var map = WorldMapSession.Current;
+                int plot = WorldMapSession.Progress.exploredCellIndices.First();
+                var coord = map.cells[plot].coord;
+                foundingTransition.GetComponentInChildren<TMP_Text>(true).text =
+                    $"宗门初立\n\n从青石村带来的凝露草已入库，可留给一名真传择日修炼。\n" +
+                    $"山门旁（{coord.col}，{coord.row}）已踏勘。随行的两名劳力可用一天开出药田，有药童即可留种。\n\n点击返回地图";
+            }
+            foundingTransition.SetActive(visible);
         }
 
         public bool IsPointerOverHudControl()
@@ -141,7 +172,7 @@ namespace Cultivation4X.WorldMap
                     return true;
                 }
             }
-            return hudControls != null &&
+            return hudControls != null && hudControls.gameObject.activeInHierarchy &&
                    RectTransformUtility.RectangleContainsScreenPoint(hudControls, Input.mousePosition);
         }
 
@@ -149,32 +180,88 @@ namespace Cultivation4X.WorldMap
             bool siteSelectionMode, bool hasSectBase, bool revealAll, PlayerData sect)
         {
             bool selecting = siteSelectionMode;
+            bool mountain = map?.generationSettings?.singleMountain == true;
             bool hintedSelection = !selecting && selectedCellIndex >= 0 &&
                 progress?.mapSites?.Any(site => site != null && site.siteType != MapSiteType.SectBase &&
                     site.cellIndex == selectedCellIndex &&
                     site.revealState == MapContentRevealState.Hinted) == true;
             if (hudCanvas != null) hudCanvas.sortingOrder = selecting ? 1000 : 100;
-            if (title != null) title.text = "世界地图";
+            WorldCell cell = map?.cells != null && selectedCellIndex >= 0 && selectedCellIndex < map.cells.Length
+                ? map.cells[selectedCellIndex] : null;
+            WorldLocation location = cell == null ? null : map.GetLocationAt(cell);
+            bool discovered = !hintedSelection && WorldLocationRules.IsLocationRevealed(location, progress);
+            var zone = cell == null || progress == null ? null : SectFunctionalZoneRules.GetZone(progress, selectedCellIndex);
+            if (title != null) title.text = mountain ? (selecting ? "选择村寨位置" : "村寨与山野") : selecting ? "选择山门位置" : hintedSelection ? "未知线索" :
+                discovered ? location.name : zone != null ? SectFunctionalZoneRules.DisplayName(map, zone) :
+                cell != null ? WorldMapCellDetailsFormatter.LandformLabel(cell.landform) : string.Empty;
+            if (!selecting && (cell == null || lastSelectedCellIndex != selectedCellIndex))
+            {
+                lastSelectedCellIndex = cell == null ? -1 : selectedCellIndex;
+                pendingZoneCancellationCell = -1;
+                bool canPlan = cell != null && !hintedSelection && zone == null && !discovered &&
+                    SectFunctionalZoneRules.CanUsePlot(map, progress, selectedCellIndex, out _);
+                selectedInfoTab = discovered || zone != null || canPlan ? 2 : 0;
+                RefreshInfoTabVisuals();
+                if (infoContent != null)
+                    infoContent.GetComponentInParent<ScrollRect>(true).verticalNormalizedPosition = 1f;
+            }
             if (selectionBlocker != null) selectionBlocker.SetActive(selecting);
-            shouldShowMapControls = selecting || hasSectBase;
+            shouldShowMapControls = selecting || (hasSectBase && cell != null);
             if (hudControls != null) hudControls.gameObject.SetActive(
                 shouldShowMapControls && (UIManager.Instance == null || !UIManager.Instance.HasOpenScreens));
-            if (infoTabs != null) infoTabs.gameObject.SetActive(!selecting && selectedCellIndex >= 0 && !hintedSelection);
+            if (infoTabs != null) infoTabs.gameObject.SetActive(!mountain && !selecting && selectedCellIndex >= 0 && !hintedSelection);
             if (confirmButton != null)
             {
                 confirmButton.gameObject.SetActive(selecting);
                 confirmButton.interactable = selecting && map?.cells != null &&
                                              selectedCellIndex >= 0 && selectedCellIndex < map.cells.Length &&
-                                             map.cells[selectedCellIndex].isBuildable;
+                                             (mountain ? MountainOrders.CanFound(map, progress, selectedCellIndex) :
+                                                 map.generationSettings?.IsSectOpening == true
+                                                 ? WorldLocationRules.CanFoundFlatSect(map, progress, selectedCellIndex)
+                                                 : map.cells[selectedCellIndex].isBuildable);
+                confirmButton.GetComponentInChildren<TMP_Text>(true).text = mountain ? "在此建寨" : "建立宗门";
             }
 
             RefreshInfoContent(map, progress, selectedCellIndex, selecting, revealAll, sect);
+            if (hudControls != null)
+            {
+                bool actionList = !selecting && !hintedSelection && selectedInfoTab == 2 && cell != null;
+                hudControls.anchorMin = new Vector2(1f, actionList ? 0.93f : 0.30f);
+                float bottom = 8f;
+                if (actionList)
+                {
+                    LayoutRebuilder.ForceRebuildLayoutImmediate(infoContent);
+                    float chrome = hudControls.GetComponent<VerticalLayoutGroup>().padding.vertical +
+                        LayoutUtility.GetPreferredHeight(title.rectTransform) +
+                        UIComponentStyles.CompactTabBarHeight + 8f;
+                    bottom = -8f - Mathf.Clamp(chrome + LayoutUtility.GetPreferredHeight(infoContent), 288f, 436f);
+                }
+                hudControls.offsetMin = new Vector2(-390f, bottom);
+            }
         }
 
         private void RefreshInfoContent(WorldMap map, WorldMapProgressState progress,
             int selectedCellIndex, bool selecting, bool revealAll, PlayerData sect)
         {
             ClearInfoDynamicItems();
+            if (map?.generationSettings?.singleMountain == true)
+            {
+                if (selecting)
+                    AddInfoText("选择一片能连到山野的陆地，村中心周围需有三个可经营的邻格。", 16);
+                else if (VillageMenu != null && selectedCellIndex >= 0)
+                {
+                    var card = AddInfoCard("村寨调度");
+                    bool siegeBarVisible = ShowSiegeProgress(card, sect.founding.externalThreat?.mountain);
+                    VillageMenu.Show(map, progress, sect.founding, selectedCellIndex,
+                        value => AddInfoText(value, 16, card),
+                        (label, command) => MapActionButton(card, label).onClick.AddListener(() =>
+                        {
+                            command();
+                            WorldMapSession.NotifyProgressChanged();
+                        }), siegeBarVisible);
+                }
+                return;
+            }
             if (selecting)
             {
                 AddInfoText(selectedCellIndex < 0
@@ -185,16 +272,7 @@ namespace Cultivation4X.WorldMap
             if (selectedCellIndex < 0 || map?.cells == null ||
                 selectedCellIndex >= map.cells.Length)
             {
-                AddInfoText("点击地图格查看详情。", 16);
                 return;
-            }
-
-            if (lastSelectedCellIndex != selectedCellIndex)
-            {
-                lastSelectedCellIndex = selectedCellIndex;
-                pendingZoneCancellationCell = -1;
-                selectedInfoTab = 0;
-                RefreshInfoTabVisuals();
             }
 
             MapSiteData hintedSite = progress?.mapSites?.FirstOrDefault(site => site != null &&
@@ -216,7 +294,7 @@ namespace Cultivation4X.WorldMap
 
         private void ShowHintedSite(WorldMap map, WorldMapProgressState progress, int selectedCellIndex)
         {
-            RectTransform card = AddInfoCard("未知线索");
+            RectTransform card = AddInfoCard("调查");
             AddInfoRow(card, "地点", "尚未发现");
             AddInfoRow(card, "预计耗时", "2 天");
             CellInteractionOption option = WorldCellInteractionRules.Generate(map, progress, selectedCellIndex)
@@ -267,26 +345,42 @@ namespace Cultivation4X.WorldMap
 
             RectTransform zoneCard = AddInfoCard("功能区规划");
             SectFunctionalZoneState zone = SectFunctionalZoneRules.GetZone(progress, selectedCellIndex);
-            AddInfoRow(zoneCard, "探索状态", known ? "已完成探索" : "尚未完成探索");
+            AddInfoRow(zoneCard, "探索状态", progress?.exploredCellIndices?.Contains(selectedCellIndex) == true ? "已完成探索" : "尚未完成探索");
             AddInfoRow(zoneCard, "影响等级", InfluenceSummary(map, progress, selectedCellIndex));
-            AddInfoRow(zoneCard, "当前用途", zone == null ? "普通地块" : "灵植区");
+            AddInfoRow(zoneCard, "当前用途", zone == null ? "普通地块" :
+                SectFunctionalZoneRules.DisplayName(map, zone));
             if (zone == null)
             {
-                bool canPlan = SectFunctionalZoneRules.CanPlan(map, progress, selectedCellIndex,
-                    out string reason);
-                AddInfoRow(zoneCard, "规划资格", canPlan ? "可规划" : reason);
+                foreach (SectFunctionalZoneDefinition definition in SectFunctionalZoneCatalog.All)
+                {
+                    bool transplant = definition.id == SectFunctionalZoneRules.NingluZoneId;
+                    string reason;
+                    bool canPlan = transplant
+                        ? SectFunctionalZoneRules.CanArrangeTransplant(map, progress, selectedCellIndex,
+                            SectFunctionalZoneRules.FindApprentice()?.CharacterId, out reason)
+                        : SectFunctionalZoneRules.CanPlan(map, progress, selectedCellIndex, definition.id, out reason);
+                    AddInfoRow(zoneCard, definition.displayName, canPlan ? (transplant ? "可留种入圃" : "可规划") : reason);
+                    AddInfoRow(zoneCard, "采收产物", ZoneOutputText(definition));
+                    AddInfoRow(zoneCard, "环境适宜度",
+                        $"{SectFunctionalZoneRules.SuitabilityMultiplier(cell, definition.id):0.0} 倍");
+                }
             }
             else
             {
-                AddInfoRow(zoneCard, "阶段", SectFunctionalZoneRules.StageName(zone.stage));
+                AddInfoRow(zoneCard, "阶段", SectFunctionalZoneRules.StageName(zone));
                 AddInfoRow(zoneCard, "进度", SectFunctionalZoneRules.ProgressText(zone));
                 AddInfoRow(zoneCard, "环境适宜度",
-                    $"{SectFunctionalZoneRules.SuitabilityMultiplier(cell):0.0} 倍");
+                    $"{SectFunctionalZoneRules.SuitabilityMultiplier(cell, zone.definitionId):0.0} 倍");
+                if (SectFunctionalZoneRules.TryGetDefinition(zone, out SectFunctionalZoneDefinition definition, out _))
+                    AddInfoRow(zoneCard, "采收产物", ZoneOutputText(definition));
                 SectDepartmentState department = SectOrganizationRules.Get(
                     PlayerManager.Instance?.playerData, zone.assignedDepartmentId);
                 AddInfoRow(zoneCard, "负责部门", department?.name ?? "未绑定");
             }
         }
+
+        private static string ZoneOutputText(SectFunctionalZoneDefinition definition) =>
+            $"{ItemDatabase.FindDefinition(definition.outputItemId)?.itemName ?? definition.outputItemId} ×{definition.outputCount}";
 
         private void ShowLocationTab(WorldMap map, WorldMapProgressState progress,
             int selectedCellIndex, PlayerData sect)
@@ -301,7 +395,6 @@ namespace Cultivation4X.WorldMap
             }
 
             RectTransform identityCard = AddInfoCard("地点概况");
-            AddInfoRow(identityCard, "名称", location.name);
             AddInfoRow(identityCard, "类型", location.type == LocationType.Sect
                 ? "玩家宗门"
                 : LocationTypeLabel(location.type));
@@ -370,16 +463,17 @@ namespace Cultivation4X.WorldMap
         {
             WorldCell cell = map.cells[selectedCellIndex];
             bool hasContent = false;
-            RectTransform actionCard = AddInfoCard("可执行行动");
+            RectTransform actionCard = RuntimeUIFactory.InfoCard(infoContent, "LocationActions");
+            infoDynamicItems.Add(actionCard.gameObject);
 
-            // 格子行动独立于地点；普通格始终由这一来源生成探索选项。
-            foreach (CellInteractionOption option in
-                     WorldCellInteractionRules.Generate(map, progress, selectedCellIndex,
-                         pendingZoneCancellationCell == selectedCellIndex))
+            var plot = SectFunctionalZoneRules.GetZone(progress, selectedCellIndex);
+            if (plot != null) HerbPlotWorkView.Show(actionCard, plot);
+            else if (map.generationSettings?.IsSectOpening == true &&
+                     SectFunctionalZoneRules.CanUsePlot(map, progress, selectedCellIndex, out _))
             {
-                if (option == null) continue;
-                hasContent = true;
-                AddCellInteractionButton(option, actionCard);
+                var village = PlayerManager.Instance?.playerData?.founding?.village;
+                int availableLabor = village == null ? 0 : village.totalLabor - village.reservedLabor;
+                AddInfoText($"开垦需 {SectFunctionalZoneRules.ClearingLabor} 名劳力，工期 1 天。当前空闲 {availableLabor} 人。", 15, actionCard);
             }
 
             // 地点行动：由 WorldLocation 提供。
@@ -403,13 +497,26 @@ namespace Cultivation4X.WorldMap
                 }
             }
 
+            // 格子行动独立于地点；普通格始终由这一来源生成探索选项。
+            foreach (CellInteractionOption option in
+                     WorldCellInteractionRules.Generate(map, progress, selectedCellIndex,
+                         pendingZoneCancellationCell == selectedCellIndex))
+            {
+                if (option == null || (plot != null && option.optionType == CellInteractionOptionType.Explore &&
+                    !option.available)) continue;
+                hasContent = true;
+                AddCellInteractionButton(option, actionCard);
+            }
+
             if (!hasContent)
                 AddInfoText("该格暂无可执行行动。", 15, actionCard);
         }
 
         private void AddCellInteractionButton(CellInteractionOption option, Transform parent = null)
         {
-            Button button = RuntimeUIFactory.Button(parent ?? infoContent, option.displayName, 46);
+            float height = option.displayName.Contains("\n") ? 60f : UIComponentStyles.CompactControlHeight;
+            Button button = MapActionButton(parent ?? infoContent, option.displayName, height);
+            button.gameObject.name = "CellInteraction_" + option.id;
             button.interactable = option.available;
             CellInteractionOption captured = option;
             button.onClick.AddListener(() => CellInteractionRequested?.Invoke(captured));
@@ -418,8 +525,7 @@ namespace Cultivation4X.WorldMap
 
         private void AddLocationMissionsButton(WorldLocation location, int missionCount, Transform parent = null)
         {
-            Button button = RuntimeUIFactory.Button(parent ?? infoContent,
-                $"地点任务（{missionCount}）", 46);
+            Button button = MapActionButton(parent ?? infoContent, $"地点任务（{missionCount}）");
             WorldLocation captured = location;
             button.onClick.AddListener(() => LocationMissionsRequested?.Invoke(captured));
             if (parent == null) infoDynamicItems.Add(button.gameObject);
@@ -427,8 +533,8 @@ namespace Cultivation4X.WorldMap
 
         private void AddActionButton(WorldLocation location, LocationAction action, Transform parent = null)
         {
-            Button button = RuntimeUIFactory.Button(parent ?? infoContent,
-                $"{action.displayName}\n消耗：{action.cost}", 52);
+            string label = action.cost > 0 ? $"{action.displayName}　消耗：{action.cost}" : action.displayName;
+            Button button = MapActionButton(parent ?? infoContent, label);
             button.interactable = action.available;
             WorldLocation capturedLocation = location;
             LocationAction capturedAction = action;
@@ -437,9 +543,53 @@ namespace Cultivation4X.WorldMap
             if (parent == null) infoDynamicItems.Add(button.gameObject);
         }
 
+        private static Button MapActionButton(Transform parent, string label, float height = UIComponentStyles.CompactControlHeight)
+        {
+            Button button = RuntimeUIFactory.Button(parent, label, height);
+            button.GetComponent<Image>().color = new Color(0.12f, 0.19f, 0.15f, 1f);
+            var text = button.GetComponentInChildren<TMP_Text>();
+            text.alignment = TextAlignmentOptions.MidlineLeft;
+            text.margin = new Vector4(12f, 0f, 8f, 0f);
+            return button;
+        }
+
         private static void AddInfoRow(Transform parent, string titleValue, string contentValue)
         {
             WorldMapInfoRow.Create(parent, titleValue, contentValue);
+        }
+
+        private static bool ShowSiegeProgress(RectTransform card, MountainThreatState siege)
+        {
+            if (siege == null || siege.endGoal <= 0 || siege.phase == MountainRaidPhase.Gathering) return false;
+            string heading = siege.phase == MountainRaidPhase.Attacking ? "守城进度" : "本次守城";
+            RuntimeUIFactory.Text(card,
+                $"{heading}　{siege.killCount}/{siege.endGoal}　存续线 {siege.firstGoal}", 16, 24);
+            var track = new GameObject("SiegeProgress", typeof(RectTransform), typeof(Image), typeof(LayoutElement));
+            track.transform.SetParent(card, false);
+            Image background = track.GetComponent<Image>();
+            background.color = new Color(0.16f, 0.18f, 0.15f, 1f);
+            background.raycastTarget = false;
+            LayoutElement height = track.GetComponent<LayoutElement>();
+            height.minHeight = height.preferredHeight = 12f;
+            float progress = Mathf.Clamp01((float)siege.killCount / siege.endGoal);
+            float firstGoal = Mathf.Clamp01((float)siege.firstGoal / siege.endGoal);
+            BarSegment(track.transform, "Kills", 0f, progress, new Color(0.29f, 0.55f, 0.39f), 0f);
+            BarSegment(track.transform, "FirstGoal", firstGoal, firstGoal, new Color(1f, 0.86f, 0.46f), 3f);
+            return true;
+        }
+
+        private static void BarSegment(Transform parent, string name, float start, float end, Color color, float width)
+        {
+            var part = new GameObject(name, typeof(RectTransform), typeof(Image));
+            part.transform.SetParent(parent, false);
+            Image image = part.GetComponent<Image>();
+            image.raycastTarget = false;
+            image.color = color;
+            RectTransform rect = image.rectTransform;
+            rect.anchorMin = new Vector2(start, 0f);
+            rect.anchorMax = new Vector2(end, 1f);
+            rect.sizeDelta = new Vector2(width, 0f);
+            rect.anchoredPosition = Vector2.zero;
         }
 
         private RectTransform AddInfoCard(string heading)
@@ -476,6 +626,7 @@ namespace Cultivation4X.WorldMap
             foreach (GameObject item in infoDynamicItems)
             {
                 if (item == null) continue;
+                item.SetActive(false);
                 if (Application.isPlaying) Destroy(item);
                 else DestroyImmediate(item);
             }
@@ -669,8 +820,12 @@ namespace Cultivation4X.WorldMap
 
         private void HandleWindowStateChanged()
         {
-            if (hudControls != null)
-                hudControls.gameObject.SetActive(shouldShowMapControls && !UIManager.Instance.HasOpenScreens);
+            if (hudControls == null) return;
+            bool returningToMap = !hudControls.gameObject.activeSelf && shouldShowMapControls && !UIManager.Instance.HasOpenScreens;
+            hudControls.gameObject.SetActive(shouldShowMapControls && !UIManager.Instance.HasOpenScreens);
+            if (returningToMap && !MountainOrders.IsMountain && lastSelectedCellIndex >= 0 &&
+                WorldMapProgressRules.GetSectBase(WorldMapSession.Progress) != null)
+                RefreshPresentationWithCurrentSelection();
         }
     }
 }

@@ -104,50 +104,30 @@ public class RandomEventManager : MonoBehaviour
     /// <summary>
     /// 创建事件任务
     /// </summary>
-    private void CreateEvent(
-        MissionData data,
-        NPCRuntime npc
-    )
+    private void CreateEvent(MissionData data, NPCRuntime npc)
     {
-
-        Mission mission =
-            new Mission(data);
-
-        mission.StartMission(npc);
-
-        MissionManager.Instance
-        .AddActiveMission(
-            mission
-        );
-
-        Debug.Log(
-        $"触发随机事件:{data.name}"
-        );
-
+        if (MissionManager.Instance == null) { Debug.LogWarning("任务系统未初始化"); return; }
+        if (!MissionManager.Instance.TryStartStoryMission(data, npc, out string reason)) Debug.LogWarning(reason);
     }
-    /// <summary>
-    /// 根据ID触发指定事件
-    /// 给TriggerEvent使用
-    /// </summary>
-    public void TriggerEvent(
-        string id,
-        NPCRuntime npc
-    )
+
+    public bool CanTriggerEvent(string id, NPCRuntime npc, out string reason)
     {
+        if (string.IsNullOrWhiteSpace(id) || !eventTemplates.TryGetValue(id, out MissionData data))
+        { reason = "事件任务模板不存在"; return false; }
+        ActionAvailability availability = ActionAvailabilityRules.QueryMission(data, npc, ActionDecisionContext.ForStory());
+        reason = availability.Reason;
+        return availability.CanExecute;
+    }
 
-        if (!eventTemplates.ContainsKey(id))
-        {
-            Debug.LogWarning(
-            $"不存在事件:{id}"
-            );
+    public bool TryTriggerEvent(string id, NPCRuntime npc, out string reason)
+    {
+        if (!CanTriggerEvent(id, npc, out reason)) return false;
+        return MissionManager.Instance.TryStartStoryMission(eventTemplates[id], npc, out reason);
+    }
 
-            return;
-        }
-
-        CreateEvent(
-            eventTemplates[id],
-            npc
-        );
+    public void TriggerEvent(string id, NPCRuntime npc)
+    {
+        if (!TryTriggerEvent(id, npc, out string reason)) Debug.LogWarning(reason);
     }
     public void TestRandomEvent()
     {

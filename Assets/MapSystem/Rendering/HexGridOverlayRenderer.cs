@@ -20,6 +20,7 @@ namespace Cultivation4X.WorldMap
         private Material ownedMaterial;
         private WorldMap3DZoomTier activeTier = WorldMap3DZoomTier.Far;
         private bool userVisible = true;
+        private bool flatMap;
 
         public int EdgeCount { get; private set; }
         public WorldMap3DZoomTier ActiveZoomTier => activeTier;
@@ -34,6 +35,7 @@ namespace Cultivation4X.WorldMap
         {
             Clear();
             if (map?.cells == null || map.cells.Length == 0) return;
+            flatMap = map.generationSettings?.UsesFlatTerrain == true;
 
             var vertices = new List<Vector3>();
             var edgeOffsets = new List<Vector2>();
@@ -41,12 +43,12 @@ namespace Cultivation4X.WorldMap
             EdgeCount = 0;
             foreach (WorldCell cell in map.cells)
             {
-                if (cell == null || cell.landform == LandformType.Mountain) continue;
+                if (cell == null || (!flatMap && cell.landform == LandformType.Mountain)) continue;
                 Vector2 center = HexGeometry.GetCenter(cell);
                 for (int edge = 0; edge < 6; edge++)
                 {
                     int neighbor = map.GetIndex(map.GetNeighbor(cell.coord, edge));
-                    if (neighbor >= 0 && neighbor < map.cells.Length &&
+                    if (!flatMap && neighbor >= 0 && neighbor < map.cells.Length &&
                         map.cells[neighbor] != null && map.cells[neighbor].landform == LandformType.Mountain)
                         continue;
                     if (neighbor >= 0 && neighbor < cell.index) continue;
@@ -82,7 +84,7 @@ namespace Cultivation4X.WorldMap
         {
             activeTier = tier;
             if (gridObject == null || ownedMaterial == null) return;
-            gridObject.SetActive(userVisible && tier != WorldMap3DZoomTier.Far);
+            gridObject.SetActive(userVisible && (flatMap || tier != WorldMap3DZoomTier.Far));
             ownedMaterial.color = tier == WorldMap3DZoomTier.Near ? nearColor :
                 tier == WorldMap3DZoomTier.Mid ? midColor : farColor;
             if (ownedMaterial.HasProperty("_WidthScale"))

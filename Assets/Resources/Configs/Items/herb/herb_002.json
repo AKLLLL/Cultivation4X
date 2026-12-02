@@ -3,7 +3,9 @@
 
     "itemName":"归元青芽",
 
-    "description":"帮助修士归纳自身灵气。",
+    "description":"可作炼丹材料。空闲且健康的弟子服用后恢复20点当前灵气，不超过自身容量。",
+
+    "use":{"targetScope":"OwnDisciple","effectType":"RestoreAura","amount":20},
 
      "itemType":"Herb",
 

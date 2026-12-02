@@ -30,4 +30,6 @@ public class ItemData
     public int maxStack;
     // 图标路径(Resources)
     public string icon;
+    // 缺省不可直接使用；配方材料与可用物品可共用同一个稳定ID。
+    public ItemUseDefinition use;
 }

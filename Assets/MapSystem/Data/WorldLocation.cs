@@ -35,7 +35,8 @@ namespace Cultivation4X.WorldMap
         ManageLabor = 2,
         ViewStatus = 3,
         ManageSect = 4,
-        DevelopResourceNode = 5
+        DevelopResourceNode = 5,
+        ManageVillage = 6
     }
 
     /// <summary>

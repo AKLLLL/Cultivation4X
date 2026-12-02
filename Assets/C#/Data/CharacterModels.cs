@@ -59,6 +59,7 @@ public class DailyCultivationResult
     public string selectedActionName;
     public CultivationActionOutcome outcome;
     public float naqiGain;
+    public float ningluBonus;
     public float auraControlGain;
     public float fatigueChange;
     public int layerBefore;
@@ -114,11 +115,17 @@ public class LifeRecord
 public class CharacterState
 {
     public string characterId;
+    public int mountainCellIndex = -1;
+    public string mountainReport;
+    public MountainReaction mountainReaction = MountainReaction.Flee;
+    public int mountainLastEncounterDay = -1;
     public string templateId;
     public string displayName;
     public int age = 16;
     public int realmLayer = 1;
     public float naqiProgress;
+    // 已预约的一次修炼用药，记录绝对日；0 表示无预约。
+    public int ningluTrainingDay;
     public float currentAura;
     public float auraControl = 10f;
     public float fatigue;
@@ -140,6 +147,7 @@ public class CharacterState
     public int baseCombatComprehension;
     public int basePhysique;
     public int combatExperience;
+    public List<string> bondedGu = new List<string>();
     public string initialFeatureId;
     public List<string> traitIds = new List<string>();
     public List<RelationshipRecord> relationships = new List<RelationshipRecord>();

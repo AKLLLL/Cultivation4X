@@ -8,6 +8,7 @@ using UnityEngine;
 
 public class SectFunctionalZoneTests
 {
+    private static SectFunctionalZoneDefinition Qingling => SectFunctionalZoneCatalog.Get(SectFunctionalZoneCatalog.DefaultDefinitionId);
     private readonly List<Object> objects = new List<Object>();
 
     [SetUp]
@@ -78,6 +79,80 @@ public class SectFunctionalZoneTests
         Assert.IsEmpty(progress.functionalZones);
     }
 
+    [TestCase(LocationType.Village, "herb_qingling_zone")]
+    [TestCase(LocationType.Village, "herb_guiyuan_zone")]
+    [TestCase(LocationType.Sect, "herb_qingling_zone")]
+    [TestCase(LocationType.Sect, "herb_guiyuan_zone")]
+    public void HandBuiltLocationBlocksBothPlanningChecksWithoutChangingItsBinding(
+        LocationType locationType, string definitionId)
+    {
+        WorldMap map = CreateMap(1);
+        WorldMapProgressState progress = CreateControlledProgress(0);
+        Assert.IsTrue(SectFunctionalZoneRules.CanPlan(map, progress, 0, definitionId, out string reason), reason);
+        var location = new WorldLocation
+        {
+            id = locationType == LocationType.Village ? "world_location_qingshi_village" : "world_location_player_sect",
+            type = locationType, name = "不可用于拒绝提示的地点名称",
+            position = new Vector2Int(0, 0), state = LocationState.Active
+        };
+        map.locations = new Dictionary<string, WorldLocation> { [location.id] = location };
+        map.cells[0].locationId = location.id;
+
+        Assert.IsFalse(SectFunctionalZoneRules.CanPlan(map, progress, 0, definitionId, out reason),
+            "只有地点绑定改变，其他规划前提仍全部满足");
+        Assert.That(reason, Does.Not.Contain(location.name));
+        Assert.IsFalse(SectFunctionalZoneRules.TryPlan(map, progress, 0, definitionId, out var zone, out string submitReason));
+        Assert.IsNull(zone);
+        Assert.AreEqual(reason, submitReason);
+        Assert.IsEmpty(progress.functionalZones);
+        Assert.AreEqual(location.id, map.cells[0].locationId);
+        Assert.AreSame(location, map.locations[location.id]);
+        Assert.AreEqual(new Vector2Int(0, 0), location.position);
+    }
+
+    [TestCase(MapContentRevealState.Hidden)]
+    [TestCase(MapContentRevealState.Hinted)]
+    [TestCase(MapContentRevealState.Discovered)]
+    public void MapSiteOccupationDoesNotDependOnItsRevealState(MapContentRevealState revealState)
+    {
+        WorldMap map = CreateMap(1);
+        WorldMapProgressState progress = CreateControlledProgress(0);
+        foreach (string id in new[] { "herb_qingling_zone", "herb_guiyuan_zone" })
+            Assert.IsTrue(SectFunctionalZoneRules.CanPlan(map, progress, 0, id, out _));
+        var site = new MapSiteData
+        {
+            siteId = "occupation_test", siteName = "不能泄露的遗迹名", cellIndex = 0,
+            siteType = MapSiteType.Ruin, revealState = revealState
+        };
+        progress.mapSites.Add(site);
+        foreach (SectFunctionalZoneDefinition definition in SectFunctionalZoneCatalog.All)
+        {
+            Assert.IsFalse(SectFunctionalZoneRules.CanPlan(map, progress, 0, definition.id, out string reason));
+            Assert.That(reason, Does.Not.Contain(site.siteName));
+            Assert.IsFalse(SectFunctionalZoneRules.TryPlan(map, progress, 0, definition.id, out _, out _));
+        }
+        Assert.AreEqual(revealState, site.revealState);
+        Assert.IsEmpty(progress.functionalZones);
+        Assert.That(map.cells[0].locationId, Is.Null.Or.Empty);
+    }
+
+    [Test]
+    public void ResourceNodeOccupationBlocksBothCropDefinitions()
+    {
+        WorldMap map = CreateMap(1);
+        WorldMapProgressState progress = CreateControlledProgress(0);
+        foreach (string id in new[] { "herb_qingling_zone", "herb_guiyuan_zone" })
+            Assert.IsTrue(SectFunctionalZoneRules.CanPlan(map, progress, 0, id, out _));
+        progress.resourceNodes.Add(new ResourceNodeRuntime { nodeId = "occupied_node", cellIndex = 0 });
+        foreach (SectFunctionalZoneDefinition definition in SectFunctionalZoneCatalog.All)
+        {
+            Assert.IsFalse(SectFunctionalZoneRules.CanPlan(map, progress, 0, definition.id, out _));
+            Assert.IsFalse(SectFunctionalZoneRules.TryPlan(map, progress, 0, definition.id, out _, out _));
+        }
+        Assert.IsEmpty(progress.functionalZones);
+        Assert.AreEqual(1, progress.resourceNodes.Count);
+    }
+
     [Test]
     public void DepartmentMembershipLeaderBindingAndDeletionFollowSingleOwnershipRules()
     {
@@ -86,7 +161,7 @@ public class SectFunctionalZoneTests
         {
             functionalZones = new List<SectFunctionalZoneState>
             {
-                new SectFunctionalZoneState { zoneId = "sect_zone_cell_0", cellIndex = 0 }
+                new SectFunctionalZoneState { definitionId = SectFunctionalZoneCatalog.DefaultDefinitionId, zoneId = "sect_zone_cell_0", cellIndex = 0 }
             }
         };
         Assert.IsTrue(SectOrganizationRules.TryCreate(player, " 百草堂 ",
@@ -150,11 +225,13 @@ public class SectFunctionalZoneTests
         WorldMapProgressState progress = CreateControlledProgress(0, 1);
         progress.functionalZones.Add(new SectFunctionalZoneState
         {
+            definitionId = SectFunctionalZoneCatalog.DefaultDefinitionId,
             zoneId = SectFunctionalZoneRules.ZoneId(0), cellIndex = 0,
             stage = FunctionalZoneStage.Planned, assignedDepartmentId = "department_0001"
         });
         progress.functionalZones.Add(new SectFunctionalZoneState
         {
+            definitionId = SectFunctionalZoneCatalog.DefaultDefinitionId,
             zoneId = SectFunctionalZoneRules.ZoneId(1), cellIndex = 1,
             stage = FunctionalZoneStage.Planned
         });
@@ -207,9 +284,10 @@ public class SectFunctionalZoneTests
         WorldMapProgressState progress = CreateControlledProgress(0);
         SectFunctionalZoneState zone = new SectFunctionalZoneState
         {
+            definitionId = SectFunctionalZoneCatalog.DefaultDefinitionId,
             zoneId = SectFunctionalZoneRules.ZoneId(0), cellIndex = 0,
             stage = FunctionalZoneStage.Planned,
-            phaseProgress = SectFunctionalZoneRules.PlannedThreshold - 1f
+            phaseProgress = Qingling.plannedWork - 1f
         };
         progress.functionalZones.Add(zone);
         DiscipleAIConfig config = DiscipleAIConfigLoader.Load();
@@ -250,9 +328,10 @@ public class SectFunctionalZoneTests
         WorldMapProgressState progress = CreateControlledProgress(0);
         SectFunctionalZoneState zone = new SectFunctionalZoneState
         {
+            definitionId = SectFunctionalZoneCatalog.DefaultDefinitionId,
             zoneId = SectFunctionalZoneRules.ZoneId(0), cellIndex = 0,
             stage = FunctionalZoneStage.Operational,
-            harvestProgress = SectFunctionalZoneRules.HarvestReadyThreshold
+            harvestProgress = Qingling.harvestWork
         };
         progress.functionalZones.Add(zone);
 
@@ -260,7 +339,7 @@ public class SectFunctionalZoneTests
             SectDutyEffectIds.HarvestHerbs, "sect_harvest_herbs"), map, progress);
         Assert.IsTrue(harvested.executed);
         Assert.AreEqual(0f, zone.harvestProgress, 0.001f);
-        Assert.AreEqual(0, warehouse.GetItemCount(SectFunctionalZoneRules.HerbItemId));
+        Assert.AreEqual(0, warehouse.GetItemCount(Qingling.outputItemId));
     }
 
     [Test]
@@ -272,9 +351,10 @@ public class SectFunctionalZoneTests
         WorldMapProgressState progress = CreateControlledProgress(0);
         SectFunctionalZoneState zone = new SectFunctionalZoneState
         {
+            definitionId = SectFunctionalZoneCatalog.DefaultDefinitionId,
             zoneId = SectFunctionalZoneRules.ZoneId(0), cellIndex = 0,
             stage = FunctionalZoneStage.Planned,
-            phaseProgress = SectFunctionalZoneRules.PlannedThreshold - 1f
+            phaseProgress = Qingling.plannedWork - 1f
         };
         progress.functionalZones.Add(zone);
 
@@ -283,17 +363,17 @@ public class SectFunctionalZoneTests
         Assert.IsTrue(opened.executed);
         Assert.AreEqual(FunctionalZoneStage.Developing, zone.stage);
 
-        zone.phaseProgress = SectFunctionalZoneRules.DevelopingThreshold - 1f;
+        zone.phaseProgress = Qingling.developingWork - 1f;
         SectDutyExecutor.Execute(Decision(zone, SectDutyEffectIds.PlantHerbs,
             "sect_plant_herbs"), map, progress);
         Assert.AreEqual(FunctionalZoneStage.Operational, zone.stage);
 
-        zone.harvestProgress = SectFunctionalZoneRules.HarvestReadyThreshold;
+        zone.harvestProgress = Qingling.harvestWork;
         SectDutyExecutionOutcome harvested = SectDutyExecutor.Execute(Decision(zone,
             SectDutyEffectIds.HarvestHerbs, "sect_harvest_herbs"), map, progress);
         Assert.IsTrue(harvested.executed);
         Assert.AreEqual(0f, zone.harvestProgress, 0.001f);
-        Assert.AreEqual(1, warehouse.GetItemCount(SectFunctionalZoneRules.HerbItemId));
+        Assert.AreEqual(1, warehouse.GetItemCount(Qingling.outputItemId));
     }
 
     [Test]
@@ -314,7 +394,7 @@ public class SectFunctionalZoneTests
             {
                 functionalZones = new List<SectFunctionalZoneState>
                 {
-                    new SectFunctionalZoneState { zoneId = "sect_zone_cell_3", cellIndex = 3,
+                    new SectFunctionalZoneState { definitionId = SectFunctionalZoneCatalog.DefaultDefinitionId, zoneId = "sect_zone_cell_3", cellIndex = 3,
                         stage = FunctionalZoneStage.Developing, phaseProgress = 4f,
                         assignedDepartmentId = "department_0001" }
                 }
@@ -335,6 +415,11 @@ public class SectFunctionalZoneTests
     [Test]
     public void NinetyDayDutySettlementIsIdenticalAtSpeedOneAndSpeedFour()
     {
+        // 本样本比较宗务与资源结算，不让其他测试遗留的事件/任务/保存会话参与。
+        typeof(EventManager).GetProperty("Instance").SetValue(null, null);
+        typeof(SaveManager).GetProperty("Instance").SetValue(null, null);
+        typeof(DiscipleDecisionManager).GetProperty("Instance").SetValue(null, null);
+        MissionManager.Instance = null;
         PlayerManager player = Add<PlayerManager>("Player");
         NPCManager npcs = Add<NPCManager>("NPCs");
         WarehouseManager warehouse = Add<WarehouseManager>("Warehouse");
@@ -432,6 +517,7 @@ public class SectFunctionalZoneTests
         WorldMapProgressState progress = CreateControlledProgress(0);
         progress.functionalZones.Add(new SectFunctionalZoneState
         {
+            definitionId = SectFunctionalZoneCatalog.DefaultDefinitionId,
             zoneId = SectFunctionalZoneRules.ZoneId(0), cellIndex = 0,
             stage = FunctionalZoneStage.Planned
         });
@@ -443,15 +529,21 @@ public class SectFunctionalZoneTests
         time.ResetForNewGame();
         time.RestoreWorldTime(new WorldTimeSaveData
         {
-            currentHour = 6f,
+            dayProgress = 0f,
             selectedSpeed = speed
         });
 
-        Assert.AreEqual(90, time.AdvanceDaysForTesting(90));
+        for (int month = 0; month < 3; month++)
+        {
+            time.AdvanceRealtimeSecondsForTesting(30f * GameCalendarRules.DaysPerMonth / speed);
+            Assert.AreEqual((month + 1) * GameCalendarRules.DaysPerMonth, time.CurrentDay);
+            Assert.IsTrue((time.PauseReasons & PauseReason.MonthEnd) != 0);
+            time.MarkSettlementRead();
+        }
         return JsonConvert.SerializeObject(new
         {
             zones = progress.functionalZones,
-            herbCount = warehouse.GetItemCount(SectFunctionalZoneRules.HerbItemId),
+            herbCount = warehouse.GetItemCount(Qingling.outputItemId),
             feedback = player.playerData.growthFeedback
         });
     }

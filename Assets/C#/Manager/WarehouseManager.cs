@@ -3,246 +3,197 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 
-
-/// <summary>
-/// 仓库管理器
-/// 所有增加、减少物品操作都通过这里
-/// </summary>
+/// <summary>库存的唯一写入入口，批量操作按声明顺序校验后同步提交。</summary>
 public class WarehouseManager : MonoBehaviour
 {
-
     public static WarehouseManager Instance;
-
-
-    /// <summary>
-    /// 当前仓库数据
-    /// </summary>
-    public WarehouseData warehouseData =
-        new WarehouseData();
-
+    public WarehouseData warehouseData = new WarehouseData();
     public event Action OnInventoryChanged;
-
-
 
     private void Awake()
     {
         if (Instance == null)
         {
             Instance = this;
-
             if (warehouseData == null) warehouseData = new WarehouseData();
             if (warehouseData.items.Count == 0)
                 warehouseData.items.Add(new ItemStack { itemId = FacilityRules.BasicMaterialId, count = 5 });
             NormalizeItems();
-
             DontDestroyUtility.MarkPersistent(gameObject);
         }
-        else
-        {
-            Destroy(gameObject);
-        }
+        else Destroy(gameObject);
     }
 
-    // UI通过这个接口读取仓库内容
     public WarehouseData GetWarehouseData()
     {
         NormalizeItems();
         return warehouseData;
     }
 
-    /// <summary>
-    /// 添加物品
-    /// </summary>
-    public void AddItem(string itemId, int count)
+    public void AddItem(string itemId, int count) => TryAddItem(itemId, count);
+
+    public bool CanAddItem(string itemId, int count) =>
+        count > 0 && PreviewBatch(new[] { new InventoryOperation(itemId, count) }).Success;
+
+    public bool CanAddRewards(IEnumerable<ItemReward> rewards)
     {
-        TryAddItem(itemId, count);
+        List<InventoryOperation> operations = new List<InventoryOperation>();
+        foreach (ItemReward reward in rewards ?? Enumerable.Empty<ItemReward>())
+        {
+            if (reward == null || reward.count <= 0) return false;
+            operations.Add(new InventoryOperation(reward.itemId, reward.count));
+        }
+        return PreviewBatch(operations).Success;
     }
 
-    public bool CanAddItem(string itemId, int count)
+    public bool TryAddItem(string itemId, int count) =>
+        count > 0 && TryApplyBatch(new[] { new InventoryOperation(itemId, count) }).Success;
+
+    public bool RemoveItem(string itemId, int count) =>
+        count > 0 && TryApplyBatch(new[] { new InventoryOperation(itemId, -count) }).Success;
+
+    public InventoryBatchResult PreviewBatch(IEnumerable<InventoryOperation> operations) =>
+        ProjectBatch(operations, out _);
+
+    public InventoryBatchResult TryApplyBatch(IEnumerable<InventoryOperation> operations)
     {
-        NormalizeItems();
-        if (string.IsNullOrWhiteSpace(itemId) || count <= 0) return false;
-        if (warehouseData.items.Exists(item => item.itemId == itemId) || IsCapacityExemptItem(itemId)) return true;
-        return GetUsedSlotCount() < GetCapacity();
+        return ApplyBatch(operations, true);
     }
 
-    public bool CanAddRewards(System.Collections.Generic.IEnumerable<ItemReward> rewards)
+    // 即时物品命令在人物效果完成前不发布库存通知；仍复用同一校验、写入与日账入口。
+    internal InventoryBatchResult TryApplyBatchSilently(IEnumerable<InventoryOperation> operations)
     {
-        NormalizeItems();
-        int freeSlots = Mathf.Max(0, GetCapacity() - GetUsedSlotCount());
-        var newIds = new System.Collections.Generic.HashSet<string>();
-        foreach (ItemReward reward in rewards ?? new ItemReward[0])
-        {
-            if (reward == null || reward.count <= 0) continue;
-            if (!warehouseData.items.Exists(item => item.itemId == reward.itemId) && !IsCapacityExemptItem(reward.itemId)) newIds.Add(reward.itemId);
-        }
-        return newIds.Count <= freeSlots;
+        return ApplyBatch(operations, false);
     }
 
-    public bool TryAddItem(string itemId, int count)
+    internal void PublishInventoryChanged() => NotifyInventoryChanged();
+
+    private InventoryBatchResult ApplyBatch(IEnumerable<InventoryOperation> operations, bool publish)
     {
-        NormalizeItems();
-        if (string.IsNullOrWhiteSpace(itemId) || count <= 0)
+        InventoryBatchResult result = ProjectBatch(operations, out Dictionary<string, int> projected);
+        if (!result.Success || result.ActualChanges.Count == 0) return result;
+
+        List<ItemStack> committed = projected.Select(item =>
+            new ItemStack { itemId = item.Key, count = item.Value }).ToList();
+        if (warehouseData == null) warehouseData = new WarehouseData();
+        warehouseData.items = committed;
+        // 整段库存与待结算差额都完成后，订阅者才能观察或请求保存。
+        foreach (ItemDayChange change in result.ActualChanges)
+            TimeManager.Instance?.RecordPreAdvanceItemChange(change.itemId, change.countChange);
+        if (publish) NotifyInventoryChanged();
+        return result;
+    }
+
+    private InventoryBatchResult ProjectBatch(IEnumerable<InventoryOperation> operations,
+        out Dictionary<string, int> projected)
+    {
+        if (!TryReadCounts(out Dictionary<string, int> before, out string reason))
         {
-            Debug.LogWarning($"拒绝无效物品变更: {itemId} x {count}");
-            return false;
+            projected = null;
+            return new InventoryBatchResult(false, reason);
         }
-
-        if (ItemDatabase.Instance != null && ItemDatabase.Instance.GetItem(itemId) == null)
+        projected = new Dictionary<string, int>(before, StringComparer.Ordinal);
+        int usedSlots = projected.Keys.Count(id => !IsCapacityExemptItem(id));
+        foreach (InventoryOperation operation in operations ?? Enumerable.Empty<InventoryOperation>())
         {
-            Debug.LogWarning($"拒绝添加未知物品: {itemId}");
-            return false;
+            if (operation == null || string.IsNullOrWhiteSpace(operation.ItemId) || operation.CountChange == 0)
+                return new InventoryBatchResult(false, "物品变化无效");
+            ItemData definition = ItemDatabase.FindDefinition(operation.ItemId);
+            if (definition == null) return new InventoryBatchResult(false, "物品不存在：" + operation.ItemId);
+            projected.TryGetValue(operation.ItemId, out int current);
+            long next = (long)current + operation.CountChange;
+            if (next < 0) return new InventoryBatchResult(false, "物品数量不足：" + (string.IsNullOrWhiteSpace(definition.itemName) ? operation.ItemId : definition.itemName));
+            if (operation.CountChange < 0 && operation.ItemId == NingluStock.ItemId && next < NingluStock.Reserved)
+                return new InventoryBatchResult(false, "凝露草已安排修炼或移栽");
+            if (next > int.MaxValue) return new InventoryBatchResult(false, "物品数量超出范围：" + operation.ItemId);
+            bool exempt = IsCapacityExemptDefinition(operation.ItemId, definition);
+            if (current == 0 && next > 0 && !exempt)
+            {
+                if (usedSlots >= GetCapacity()) return new InventoryBatchResult(false, "仓库容量不足");
+                usedSlots++;
+            }
+            if (current > 0 && next == 0 && !exempt) usedSlots--;
+            if (next == 0) projected.Remove(operation.ItemId);
+            else projected[operation.ItemId] = (int)next;
         }
+        Dictionary<string, int> finalCounts = projected;
+        List<ItemDayChange> changes = before.Keys.Concat(finalCounts.Keys).Distinct(StringComparer.Ordinal)
+            .OrderBy(id => id, StringComparer.Ordinal).Select(id => new ItemDayChange
+            {
+                itemId = id,
+                countChange = (finalCounts.TryGetValue(id, out int after) ? after : 0) -
+                    (before.TryGetValue(id, out int prior) ? prior : 0)
+            }).Where(change => change.countChange != 0).ToList();
+        return new InventoryBatchResult(true, null, changes);
+    }
 
-        if (!CanAddItem(itemId, count))
+    private bool TryReadCounts(out Dictionary<string, int> counts, out string reason)
+    {
+        counts = new Dictionary<string, int>(StringComparer.Ordinal);
+        reason = null;
+        foreach (ItemStack item in warehouseData?.items ?? Enumerable.Empty<ItemStack>())
         {
-            Debug.LogWarning($"仓库容量不足，无法加入新种类: {itemId}");
-            return false;
+            // 沿用旧规范化规则，但预览与失败提交不修改原列表。
+            if (item == null || string.IsNullOrWhiteSpace(item.itemId) || item.count <= 0) continue;
+            counts.TryGetValue(item.itemId, out int previous);
+            long total = (long)previous + item.count;
+            if (total > int.MaxValue)
+            {
+                reason = "库存数量超出范围：" + item.itemId;
+                return false;
+            }
+            counts[item.itemId] = (int)total;
         }
-
-        //寻找仓库是否已有这个物品
-        ItemStack item =
-            warehouseData.items.Find(
-                x => x.itemId == itemId
-            );
-
-        //已有该物品
-        if (item != null)
-        {
-            item.count += count;
-        }
-
-        //没有该物品
-        else
-        {
-            ItemStack newItem = new ItemStack();
-
-            newItem.itemId = itemId;
-            newItem.count = count;
-
-            warehouseData.items.Add(newItem);
-        }
-
-
-        Debug.Log(
-            $"仓库获得 {itemId} x {count}"
-        );
-        OnInventoryChanged?.Invoke();
-        TimeManager.Instance?.RecordPreAdvanceItemChange(itemId, count);
         return true;
     }
 
-    public bool RemoveItem(
-    string itemId,
-    int count)
+    private void NotifyInventoryChanged()
     {
-        NormalizeItems();
-        if (string.IsNullOrWhiteSpace(itemId) || count <= 0)
-            return false;
-
-        ItemStack item =
-            warehouseData.items.Find(
-            x => x.itemId == itemId
-            );
-
-        if (item == null)
+        Action listeners = OnInventoryChanged;
+        if (listeners == null) return;
+        foreach (Action listener in listeners.GetInvocationList())
         {
-            Debug.Log(
-            $"没有物品:{itemId}"
-            );
-
-            return false;
+            try { listener(); }
+            catch (Exception exception)
+            {
+                Debug.LogWarning("库存界面刷新失败，库存变更已保留: " + exception.Message);
+            }
         }
-        if (item.count < count)
-        {
-            Debug.Log(
-            $"物品数量不足:{itemId}"
-            );
-
-            return false;
-        }
-
-        item.count -= count;
-
-        if (item.count <= 0)
-        {
-            warehouseData.items.Remove(item);
-        }
-
-
-        Debug.Log(
-            $"消耗 {itemId} x {count}"
-        );
-
-        OnInventoryChanged?.Invoke();
-        TimeManager.Instance?.RecordPreAdvanceItemChange(itemId, -count);
-
-
-        return true;
-
     }
 
     public int GetItemCount(string itemId)
     {
         NormalizeItems();
-        int total = 0;
-        foreach (ItemStack item in warehouseData.items)
-            if (item.itemId == itemId) total += item.count;
-        return total;
+        return warehouseData.items.FirstOrDefault(item => item.itemId == itemId)?.count ?? 0;
     }
 
-    public bool HasItem(string itemId, int count = 1) =>
-        count >= 0 && GetItemCount(itemId) >= count;
+    public bool HasItem(string itemId, int count = 1) => count >= 0 && GetItemCount(itemId) >= count;
 
-    /// <summary>V24 固定容量；仓库开放状态不再提供等级成长。</summary>
-    public int GetCapacity()
-    {
-        return FacilityRules.WarehouseSlots;
-    }
+    /// <summary>仍按物品种类占槽；不启用 ItemData.maxStack 作为全仓数量上限。</summary>
+    public int GetCapacity() => FacilityRules.WarehouseSlots;
 
-    /// <summary>当前已占用的物品种类槽位数（数量为 0 的槽不计入）。</summary>
     public int GetUsedSlotCount()
     {
         NormalizeItems();
-        return warehouseData.items.Count(item => item != null && !IsCapacityExemptItem(item.itemId));
+        return warehouseData.items.Count(item => !IsCapacityExemptItem(item.itemId));
     }
 
-    /// <summary>剩余可容纳的新物品种类槽位数。</summary>
     public int GetFreeSlotCount() => Mathf.Max(0, GetCapacity() - GetUsedSlotCount());
 
     public void NormalizeItems()
     {
+        if (!TryReadCounts(out Dictionary<string, int> counts, out string reason))
+            throw new InvalidOperationException(reason);
         if (warehouseData == null) warehouseData = new WarehouseData();
-        if (warehouseData.items == null) warehouseData.items = new List<ItemStack>();
-
-        Dictionary<string, ItemStack> merged = new Dictionary<string, ItemStack>();
-        for (int i = warehouseData.items.Count - 1; i >= 0; i--)
-        {
-            ItemStack item = warehouseData.items[i];
-            if (item == null || string.IsNullOrWhiteSpace(item.itemId) || item.count <= 0)
-            {
-                warehouseData.items.RemoveAt(i);
-                continue;
-            }
-
-            if (merged.TryGetValue(item.itemId, out ItemStack existing))
-            {
-                existing.count += item.count;
-                warehouseData.items.RemoveAt(i);
-            }
-            else
-            {
-                merged[item.itemId] = item;
-            }
-        }
+        if (warehouseData.items != null && warehouseData.items.Count == counts.Count &&
+            warehouseData.items.All(item => item != null && !string.IsNullOrWhiteSpace(item.itemId) &&
+                item.count > 0 && counts[item.itemId] == item.count)) return;
+        warehouseData.items = counts.Select(item => new ItemStack { itemId = item.Key, count = item.Value }).ToList();
     }
 
+    public static bool IsCapacityExemptItem(string itemId) =>
+        IsCapacityExemptDefinition(itemId, ItemDatabase.FindDefinition(itemId));
 
-    public static bool IsCapacityExemptItem(string itemId)
-    {
-        if (itemId == FacilityRules.SpiritStoneId) return true;
-        ItemData definition = ItemDatabase.Instance?.GetItem(itemId);
-        return definition?.tags != null && definition.tags.Contains("warehouse_capacity_exempt");
-    }
-
+    private static bool IsCapacityExemptDefinition(string itemId, ItemData definition) =>
+        itemId == FacilityRules.SpiritStoneId || definition?.tags?.Contains("warehouse_capacity_exempt") == true;
 }

@@ -345,49 +345,8 @@ public static class DiscipleAIEvaluator
     }
 
     private static string FilterReason(NPCRuntime npc, IdentityDefinition identity,
-        ActionDefinition action, ActionEvaluationContext context)
-    {
-        if (npc == null || !npc.CanDispatch()) return "弟子当前无法自主行动";
-        if (identity == null || action.identityIds == null || !action.identityIds.Contains(identity.id))
-            return "身份不符";
-        if (action.executionKind != context.ExecutionKind) return "执行方式不符";
-        if (context.ExecutionKind == ActionExecutionKind.SectDuty)
-            return string.IsNullOrWhiteSpace(action.sectDutyEffectId) ? "宗务效果不存在" : null;
-
-        int day = context.CurrentDay >= 0
-            ? context.CurrentDay
-            : TimeManager.Instance == null ? 0 : TimeManager.Instance.CurrentDay;
-        if (DiscipleMentalStateRules.IsAutonomyCoolingDown(npc, day))
-            return "自主研读后冷却中";
-        if (action.minIntervalDays > 0)
-        {
-            int lastEndDay = DiscipleMissionBridge.GetMostRecentMissionEndDay(npc, action.missionId);
-            if (lastEndDay >= 0 && day <= lastEndDay + action.minIntervalDays) return "冷却中";
-        }
-        if (MissionManager.Instance == null) return "任务系统未初始化";
-        MissionData data = MissionManager.Instance.GetMissionData(action.missionId);
-        if (data == null) return "任务模板不存在";
-        if (data.nodes != null && data.nodes.Count > 0) return "任务包含节点";
-        if (data.itemCosts != null && data.itemCosts.Count > 0) return "需要消耗资源";
-        if (data.missionType == MissionType.WorldEvent || data.generatedByMap || data.isStoryAction)
-            return "不属于自主任务";
-        if (!MonthlyPlanRules.CanStartAutonomousMission(npc, data.needDays, day, out string budgetReason))
-            return budgetReason;
-
-        if (data.isFacilityAction)
-        {
-            if (data.requiresFacility && PlayerManager.Instance?.HasFacility(data.requiredFacility) != true)
-                return "对应宗门功能尚未开放";
-            bool occupied = MissionManager.Instance.GetActiveMissions().Any(mission =>
-                mission?.Data != null && mission.Data.isFacilityAction &&
-                mission.Data.requiredFacility == data.requiredFacility &&
-                (mission.State == MissionState.Active || mission.State == MissionState.WaitingNode ||
-                 mission.State == MissionState.AwaitingReward));
-            if (occupied) return "设施正在使用";
-        }
-        return null;
-    }
-
+        ActionDefinition action, ActionEvaluationContext context) =>
+        ActionAvailabilityRules.QueryAction(npc, identity, action, context).Reason;
     // ---------------------------------------------------------------
     // 工具
     // ---------------------------------------------------------------

@@ -1,0 +1,15 @@
+{
+  "itemId": "awakening_flower",
+  "itemName": "开窍花",
+  "description": "本年举行大典时每人消耗一朵，不能跨年留用。",
+  "itemType": "Herb",
+  "tags": [
+    "warehouse_capacity_exempt",
+    "village_flower"
+  ],
+  "quality": "Normal",
+  "rank": 1,
+  "price": 0,
+  "stackable": true,
+  "maxStack": 999
+}

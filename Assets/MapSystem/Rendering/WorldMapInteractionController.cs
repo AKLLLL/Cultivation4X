@@ -38,7 +38,7 @@ namespace Cultivation4X.WorldMap
 
             if (!pointerDown || !Input.GetMouseButtonUp(0)) return;
             pointerDown = false;
-            if (!lastAllowClick) return;
+            if (!lastAllowClick || !allowClick) return;
             if ((Input.mousePosition - pointerDownPosition).sqrMagnitude > ClickDragThresholdSquared) return;
             if (terrainRenderer.TryPickCell(Camera.main, Input.mousePosition, out int cellIndex))
                 SelectCell(cellIndex);

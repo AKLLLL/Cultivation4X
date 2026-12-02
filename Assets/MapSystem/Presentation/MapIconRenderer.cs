@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Linq;
 using UnityEngine;
 
 namespace Cultivation4X.WorldMap
@@ -20,7 +21,19 @@ namespace Cultivation4X.WorldMap
         // 默认 false 保持 TerrainTest 演示模式不变；正式游戏预制体设为 true，
         // 真实图标只画在已知格上；Hidden 不画，Hinted 可越过遮罩显示匿名问号。
         [SerializeField] private bool respectKnowledgeMask;
+        [SerializeField] private Shader territoryArtShader;
+        private Material artMaterial;
+        [SerializeField] private Sprite sectGate;
+        [SerializeField] private Sprite villageBuildings;
+        [SerializeField] private Sprite pineOutcrop;
+        [SerializeField] private Sprite plannedPlot;
+        [SerializeField] private Sprite developingPlot;
+        [SerializeField] private Sprite operationalPlot;
+        private readonly List<Transform> paintedIcons = new List<Transform>();
         private bool hasMap;
+        private bool flatMap;
+        private readonly Dictionary<string, TextMesh> villageMarkers = new Dictionary<string, TextMesh>();
+        private Font villageFont;
         private bool politicalMapEnabled = true;
         private int selectedCellIndex = -1;
         private int lastCurveRevision = -1;
@@ -37,28 +50,39 @@ namespace Cultivation4X.WorldMap
 
         public void Render(WorldMap map, WorldMapProgressState progress)
         {
-            Clear();
+            ClearSiteIcons();
+            if (map?.generationSettings?.singleMountain != true) ClearVillageMarkers();
             if (map?.cells == null || progress?.mapSites == null) return;
             if (terrainRenderer == null) terrainRenderer = FindObjectOfType<TerrainRenderer>();
             hasMap = true;
+            bool village = map.generationSettings?.singleMountain == true;
+            flatMap = map.generationSettings?.UsesFlatTerrain == true;
 
-            HashSet<int> knownCells = respectKnowledgeMask
+            HashSet<int> knownCells = respectKnowledgeMask && !village
                 ? WorldMapInfluenceRules.CollectKnownCellIndices(map, progress, false)
                 : null;
             HashSet<int> visibleLocationCells = CollectVisibleLocationCells(
                 map, progress, knownCells, respectKnowledgeMask);
+            var playerLand = new HashSet<int>();
+            if (progress.cellInfluences != null)
+                foreach (var influence in progress.cellInfluences)
+                    if (WorldMapInfluenceOverlayRenderer.IsPlayerTerritory(influence))
+                        playerLand.Add(influence.cellIndex);
+            var occupied = new HashSet<int>(visibleLocationCells);
             foreach (MapSiteData site in progress.mapSites)
             {
                 if (site == null || site.cellIndex < 0 || site.cellIndex >= map.cells.Length) continue;
                 bool isSectBase = site.siteType == MapSiteType.SectBase;
                 bool hinted = !isSectBase &&
                               site.revealState == MapContentRevealState.Hinted;
+                if (flatMap && hinted) continue;
                 if (knownCells != null && !isSectBase && !hinted && !knownCells.Contains(site.cellIndex)) continue;
                 if (!isSectBase && site.revealState == MapContentRevealState.Hidden) continue;
                 if (visibleLocationCells.Contains(site.cellIndex)) continue;
                 WorldCell cell = map.cells[site.cellIndex];
                 if (cell == null) continue;
 
+                occupied.Add(site.cellIndex);
                 Vector2 center = HexGeometry.GetCenter(cell);
                 float top = MapPresentationLayer.GetIconHeight(map, cell);
                 GameObject root = new GameObject(hinted ? "SiteHint_" + site.cellIndex : "SiteIcon_" + site.siteType);
@@ -98,7 +122,17 @@ namespace Cultivation4X.WorldMap
                         new HexCoord(location.position.x, location.position.y));
                     if (locationCell < 0 || locationCell >= map.cells.Length) continue;
                     if (!visibleLocationCells.Contains(locationCell)) continue;
-                    AddWorldLocationIcon(map, location, locationCell);
+                    Sprite art = null;
+                    if (playerLand.Contains(locationCell))
+                    {
+                        if (location.id == WorldLocationRules.PlayerSectId)
+                            art = village ? villageBuildings : sectGate;
+                        if (location.id == WorldLocationRules.StarterVillageId) art = villageBuildings;
+                    }
+                    bool clearedNest = village && location.type == LocationType.MonsterNest &&
+                        progress.mapSites.Any(site => site.siteId == location.sourceMapSiteId &&
+                            site.siteState == MapSiteState.Investigated);
+                    AddWorldLocationIcon(map, location, locationCell, art, clearedNest);
                 }
             }
             foreach (SectFunctionalZoneState zone in progress.functionalZones ??
@@ -106,14 +140,77 @@ namespace Cultivation4X.WorldMap
             {
                 if (zone == null || zone.cellIndex < 0 || zone.cellIndex >= map.cells.Length) continue;
                 if (knownCells != null && !knownCells.Contains(zone.cellIndex)) continue;
-                AddFunctionalZoneIcon(map, zone);
+                occupied.Add(zone.cellIndex);
+                Sprite art = playerLand.Contains(zone.cellIndex) ? PlotSprite(zone.stage) : null;
+                AddFunctionalZoneIcon(map, zone, art);
             }
+            if (!flatMap && pineOutcrop != null)
+                foreach (int index in playerLand)
+                {
+                    if (index < 0 || index >= map.cells.Length || occupied.Contains(index)) continue;
+                    var cell = map.cells[index];
+                    if (cell == null || (cell.landform != LandformType.Hill &&
+                        cell.landform != LandformType.Mountain) || (index % 3 != 0)) continue;
+                    var pine = new GameObject("TerritoryPine");
+                    PlaceArt(pine, map, cell, pineOutcrop);
+                }
             SetSelectedCell(selectedCellIndex);
         }
 
-        private void AddFunctionalZoneIcon(WorldMap map, SectFunctionalZoneState zone)
+        private Sprite PlotSprite(FunctionalZoneStage stage)
+        {
+            switch (stage)
+            {
+                case FunctionalZoneStage.ClearingWithLabor:
+                case FunctionalZoneStage.Planned: return plannedPlot;
+                case FunctionalZoneStage.Developing: return developingPlot;
+                case FunctionalZoneStage.Operational: return operationalPlot;
+                default: return null;
+            }
+        }
+
+        private void PlaceArt(GameObject root, WorldMap map, WorldCell cell, Sprite sprite)
+        {
+            Vector2 center = HexGeometry.GetCenter(cell);
+            root.transform.SetParent(transform, false);
+            var flat = transform.TransformPoint(new Vector3(center.x,
+                MapPresentationLayer.GetHeight(map, cell), center.y));
+            root.transform.position = terrainRenderer != null ? terrainRenderer.CurveWorldPosition(flat) : flat;
+            var art = root.AddComponent<SpriteRenderer>();
+            art.sprite = sprite;
+            if (territoryArtShader != null)
+            {
+                if (artMaterial == null) artMaterial = new Material(territoryArtShader) { renderQueue = 3100 };
+                art.sharedMaterial = artMaterial;
+            }
+            iconObjects.Add(root);
+            flatIconPositions.Add(flat);
+            paintedIcons.Add(root.transform);
+            Camera camera = Camera.main;
+            if (camera != null) root.transform.rotation = camera.transform.rotation;
+        }
+
+        private void AddFunctionalZoneIcon(WorldMap map, SectFunctionalZoneState zone, Sprite art)
         {
             WorldCell cell = map.cells[zone.cellIndex];
+            if (cell == null) return;
+            if (art != null)
+            {
+                var plot = new GameObject("FunctionalZone_" + zone.zoneId);
+                PlaceArt(plot, map, cell, art);
+                if (zone.stage == FunctionalZoneStage.Operational && developingPlot != null &&
+                    territoryArtShader != null && SectFunctionalZoneRules.ProgressThreshold(zone) > 0f)
+                {
+                    var renderer = plot.GetComponent<SpriteRenderer>();
+                    var cycle = new MaterialPropertyBlock();
+                    renderer.GetPropertyBlock(cycle);
+                    cycle.SetTexture("_SeedlingTex", developingPlot.texture);
+                    cycle.SetFloat("_CropMaturity", SectFunctionalZoneRules.WorkFraction(zone));
+                    renderer.SetPropertyBlock(cycle);
+                }
+                farViewPersistentIcons.Add(plot);
+                return;
+            }
             Vector2 center = HexGeometry.GetCenter(cell);
             float top = MapPresentationLayer.GetIconHeight(map, cell);
             GameObject root = new GameObject("FunctionalZone_" + zone.zoneId, typeof(TerrainLabel));
@@ -157,15 +254,25 @@ namespace Cultivation4X.WorldMap
             return result;
         }
 
-        private void AddWorldLocationIcon(WorldMap map, WorldLocation location, int cellIndex)
+        private void AddWorldLocationIcon(WorldMap map, WorldLocation location, int cellIndex, Sprite art, bool clearedNest)
         {
             WorldCell cell = map.cells[map.GetIndex(
                 new HexCoord(location.position.x, location.position.y))];
             if (cell == null) return;
             Vector2 center = HexGeometry.GetCenter(cell);
             float top = MapPresentationLayer.GetIconHeight(map, cell);
+            if (art != null)
+            {
+                var landmark = new GameObject("LocationMarker_" + location.type);
+                PlaceArt(landmark, map, cell, art);
+                locationMarkers[cellIndex] = LocationMarkerRenderer.AddSelectedName(landmark,
+                    location.name, Vector3.up * (art.bounds.max.y + 0.2f));
+                return;
+            }
             GameObject root = LocationMarkerRenderer.CreateRoot(center, top,
                 location.type, location.name);
+            if (clearedNest)
+                root.GetComponent<TerrainLabel>().Set("迹", new Color(0.72f, 0.78f, 0.68f));
             root.transform.SetParent(transform, false);
             Vector3 flatPosition = transform.TransformPoint(new Vector3(center.x, top, center.y));
             root.transform.position = terrainRenderer != null
@@ -184,6 +291,101 @@ namespace Cultivation4X.WorldMap
                 if (pair.Value != null) pair.Value.SetSelected(pair.Key == cellIndex);
         }
 
+        internal void RefreshVillageMarkers(WorldMap map, FoundingState founding,
+            IEnumerable<CharacterState> actors, IEnumerable<int> raiderCells, System.Func<string, bool> isDown)
+        {
+            var keep = new HashSet<string>();
+            if (map?.cells != null && founding?.sectCreated == true)
+            {
+                AddVillageMarker(map, keep, "spring", founding.selectedWorldCellIndex, "泉",
+                    new Color(0.47f, 1f, 1f), new Vector2(-0.34f, 0.30f));
+                var buildings = founding.village?.economy?.buildings;
+                if (buildings != null)
+                    foreach (var building in buildings)
+                    {
+                        if (building == null) continue;
+                        string symbol = building.kind == VillageBuildingKind.House ? "屋" :
+                            building.kind == VillageBuildingKind.Farm ? "田" : "花";
+                        AddVillageMarker(map, keep, "building-" + building.cellIndex, building.cellIndex,
+                            symbol, building.completed ? new Color(1f, 0.89f, 0.58f) : Color.gray, Vector2.zero);
+                    }
+                if (actors != null)
+                {
+                    string chief = founding.village?.economy?.chiefId;
+                    foreach (var group in actors.Where(actor => actor != null && actor.IsAlive)
+                        .GroupBy(actor => actor.mountainCellIndex))
+                    {
+                        int slot = 0;
+                        int count = group.Count();
+                        foreach (var actor in group.OrderBy(actor => actor.characterId, System.StringComparer.Ordinal))
+                        {
+                            bool fallen = isDown != null && isDown(actor.characterId);
+                            string glyph = fallen ? "伤" : actor.characterId == chief ? "长" :
+                                string.IsNullOrEmpty(actor.displayName) ? "修" : actor.displayName.Substring(0, 1);
+                            Color color = fallen ? new Color(1f, 0.55f, 0.26f) : new Color(0.66f, 1f, 0.93f);
+                            float angle = Mathf.PI * (1.5f + 2f * slot++ / count);
+                            Vector2 offset = new Vector2(Mathf.Cos(angle), Mathf.Sin(angle)) * 0.55f;
+                            AddVillageMarker(map, keep, "actor-" + actor.characterId, group.Key, glyph, color, offset);
+                        }
+                    }
+                }
+                if (raiderCells != null)
+                    foreach (var group in raiderCells.GroupBy(index => index))
+                        AddVillageMarker(map, keep, "raider-" + group.Key, group.Key,
+                            group.Count() > 1 ? "兽" + group.Count() : "兽", new Color(1f, 0.41f, 0.30f),
+                            new Vector2(0.35f, 0.32f));
+            }
+            foreach (string id in villageMarkers.Keys.Where(id => !keep.Contains(id)).ToArray())
+            {
+                DestroyOwned(villageMarkers[id].transform.parent.gameObject);
+                villageMarkers.Remove(id);
+            }
+        }
+
+        private Material villageBadgeMaterial;
+        private Material villageGlyphMaterial;
+        private void AddVillageMarker(WorldMap map, HashSet<string> keep, string id, int cellIndex,
+            string glyph, Color color, Vector2 offset)
+        {
+            if (!WorldMapProgressRules.IsValidCell(map, cellIndex)) return;
+            keep.Add(id);
+            if (!villageMarkers.TryGetValue(id, out TextMesh text))
+            {
+                GameObject badge = new GameObject("VillageMarker-" + id, typeof(MeshFilter), typeof(MeshRenderer));
+                badge.transform.SetParent(transform, false);
+                badge.GetComponent<MeshFilter>().sharedMesh = SharedQuad();
+                if (villageBadgeMaterial == null)
+                    villageBadgeMaterial = new Material(Shader.Find("Unlit/Color"))
+                    {
+                        color = new Color(0.10f, 0.15f, 0.15f), renderQueue = 3110
+                    };
+                badge.GetComponent<MeshRenderer>().sharedMaterial = villageBadgeMaterial;
+                badge.transform.localRotation = Quaternion.Euler(90f, 0f, 0f);
+                badge.transform.localScale = Vector3.one * 0.48f;
+                text = new GameObject("Glyph", typeof(TextMesh)).GetComponent<TextMesh>();
+                text.transform.SetParent(badge.transform, false);
+                text.transform.localPosition = Vector3.back * 0.02f;
+                if (villageFont == null) villageFont = Resources.Load<Font>("SourceHanSansHWSC-Bold");
+                if (villageFont != null)
+                {
+                    text.font = villageFont;
+                    if (villageGlyphMaterial == null)
+                        villageGlyphMaterial = new Material(villageFont.material) { renderQueue = 3120 };
+                    text.GetComponent<MeshRenderer>().sharedMaterial = villageGlyphMaterial;
+                }
+                text.anchor = TextAnchor.MiddleCenter;
+                text.alignment = TextAlignment.Center;
+                text.fontSize = 48;
+                villageMarkers.Add(id, text);
+            }
+            Vector2 center = HexGeometry.GetCenter(map.cells[cellIndex]) + offset;
+            text.transform.parent.localPosition = new Vector3(center.x,
+                MapPresentationLayer.GetIconHeight(map, map.cells[cellIndex]) + 0.02f, center.y);
+            text.characterSize = glyph.Length > 1 ? 0.12f : 0.17f;
+            text.color = color;
+            text.text = glyph;
+        }
+
         /// <summary>远景模式：隐藏普通地点图标；匿名线索保留，便于玩家寻找探索目标。</summary>
         public void SetFarViewVisible(bool visible)
         {
@@ -198,7 +400,10 @@ namespace Cultivation4X.WorldMap
         {
             if (!hasMap) return;
             RefreshCurvePositions();
-            if (!politicalMapEnabled)
+            Camera camera = Camera.main;
+            if (camera != null)
+                foreach (var art in paintedIcons) art.rotation = camera.transform.rotation;
+            if (flatMap || !politicalMapEnabled)
             {
                 SetFarViewVisible(false);
                 return;
@@ -210,6 +415,19 @@ namespace Cultivation4X.WorldMap
 
         public void Clear()
         {
+            ClearSiteIcons();
+            ClearVillageMarkers();
+        }
+
+        private void ClearVillageMarkers()
+        {
+            foreach (TextMesh marker in villageMarkers.Values)
+                if (marker != null) DestroyOwned(marker.transform.parent.gameObject);
+            villageMarkers.Clear();
+        }
+
+        private void ClearSiteIcons()
+        {
             foreach (GameObject iconObject in iconObjects)
             {
                 if (iconObject != null) DestroyOwned(iconObject);
@@ -218,6 +436,7 @@ namespace Cultivation4X.WorldMap
             farViewPersistentIcons.Clear();
             flatIconPositions.Clear();
             locationMarkers.Clear();
+            paintedIcons.Clear();
             hasMap = false;
             lastCurveRevision = -1;
         }
@@ -290,7 +509,13 @@ namespace Cultivation4X.WorldMap
             return material;
         }
 
-        private void OnDestroy() => Clear();
+        private void OnDestroy()
+        {
+            Clear();
+            if (artMaterial != null) DestroyOwned(artMaterial);
+            if (villageBadgeMaterial != null) DestroyOwned(villageBadgeMaterial);
+            if (villageGlyphMaterial != null) DestroyOwned(villageGlyphMaterial);
+        }
 
         private static void DestroyOwned(Object value)
         {

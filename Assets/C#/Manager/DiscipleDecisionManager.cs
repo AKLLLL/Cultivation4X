@@ -101,7 +101,7 @@ public class DiscipleDecisionManager : MonoBehaviour
     {
         foreach (NPCRuntime npc in disciples)
         {
-            if (npc.State != NPCState.Idle || npc.CurrentMission != null) continue;
+            if (!ActionOccupancyRules.Query(npc, day + 1).CanDispatch || npc.CurrentMission != null) continue;
 
             DiscipleAIContext context = GetOrCreateContext(npc);
             if (context.LastActionEndedDay == day) continue;              // 完成后冷却
@@ -119,14 +119,14 @@ public class DiscipleDecisionManager : MonoBehaviour
                 continue;
             }
 
-            ExperienceGenerator.WriteDecisionRecord(npc, decision.Selected, decision.ReasonLabel, day);
-            Mission mission = DiscipleMissionBridge.StartAutonomousMission(decision.Selected, npc, out string reason);
+            Mission mission = DiscipleMissionBridge.StartAutonomousMission(decision.Selected, npc, day, out string reason);
             if (mission == null)
             {
                 Debug.LogWarning($"[DiscipleAI] {npc.Character.displayName} 自主行动启动失败: {reason}");
                 continue;
             }
 
+            ExperienceGenerator.WriteDecisionRecord(npc, decision.Selected, decision.ReasonLabel, day);
             context.LastAction = decision.Selected;
             context.LastDecisionDay = day;
             DiscipleAIDebug.Log($"{npc.Character.displayName} 已决定: {decision.Selected.displayName}");

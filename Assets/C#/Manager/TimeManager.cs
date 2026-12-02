@@ -6,7 +6,7 @@ using UnityEngine;
 
 /// <summary>
 /// 游戏时间管理器。
-/// 负责现实秒到游戏小时的换算、日历节点与唯一日结编排。
+/// 负责现实秒到当日进度的换算、日历节点与唯一日结编排。
 /// </summary>
 public class TimeManager : MonoBehaviour
 {
@@ -17,7 +17,13 @@ public class TimeManager : MonoBehaviour
     /// </summary>
     public int CurrentDay { get; private set; } = 0;
     public int ActiveDay => CurrentDay + 1;
-    public float CurrentHour { get; private set; } = 6f;
+    public float DayProgress { get; private set; }
+    // 只供旧表现调用方换算；小时不再决定行动、派遣或结算。
+    public float CurrentHour => DayProgress * 24f;
+    public bool IsAdvancingDay => isAdvancingDay;
+    public bool IsSavingCompletedDay { get; private set; }
+    public bool HasSettlementFailed => (PauseReasons & PauseReason.SettlementFailure) != 0;
+    public int SettlementDay => isAdvancingDay && !publishingCompletedDay ? settlingDay : ActiveDay;
     public float SelectedSpeed { get; private set; } = 1f;
     public PauseReason PauseReasons { get; private set; } = PauseReason.Player | PauseReason.FlowState;
     public bool IsPaused => PauseReasons != PauseReason.None;
@@ -40,7 +46,11 @@ public class TimeManager : MonoBehaviour
         new System.Collections.Generic.Dictionary<string, int>(StringComparer.Ordinal);
     private readonly System.Collections.Generic.List<string> threatNotices = new System.Collections.Generic.List<string>();
     private bool isAdvancingDay;
+    private int settlingDay;
+    private bool publishingCompletedDay;
     private DailyScheduleState dailySchedule;
+    private readonly Dictionary<string, DayOccupationSnapshot> dayOccupations =
+        new Dictionary<string, DayOccupationSnapshot>(StringComparer.Ordinal);
     private WorldTimeConfig config;
     public DaySettlementSummary UnreadDaySettlement { get; private set; }
     public bool IsSettlementOpen { get; private set; }
@@ -58,22 +68,10 @@ public class TimeManager : MonoBehaviour
         }
     }
 
-    private void Update()
-    {
-        SynchronizePauseReasons();
-        EnsureCurrentDayPrepared();
-        if (IsPaused || !CanWorldClockRun()) return;
-        float gameHours = Time.unscaledDeltaTime * 24f / config.secondsPerDay * SelectedSpeed;
-        AdvanceHoursInternal(gameHours, false);
-    }
+    private void Update() => AdvanceRealtimeSeconds(Time.unscaledDeltaTime);
 
-    /// <summary>
-    /// 兼容旧测试入口；正式玩法由世界时钟跨过午夜触发。
-    /// </summary>
-    public void EndDay()
-    {
-        AdvanceOneDayForTesting();
-    }
+    /// <summary>兼容旧场景按钮；与正式日制相同，不能绕过任何暂停条件。</summary>
+    public void EndDay() => AdvanceDays(1);
 
     public void PauseByPlayer()
     {
@@ -90,10 +88,10 @@ public class TimeManager : MonoBehaviour
             return false;
         }
         SynchronizePauseReasons();
-        PauseReason blocking = PauseReasons & ~(PauseReason.Player);
-        if (blocking != PauseReason.None)
+        PauseReason blocking = PauseReasons & ~PauseReason.Player;
+        if (blocking != PauseReason.None || isAdvancingDay)
         {
-            reason = PauseReasonLabel(blocking);
+            reason = isAdvancingDay ? "正在结算当天" : PauseReasonLabel(blocking);
             return false;
         }
         SelectedSpeed = multiplier;
@@ -111,52 +109,47 @@ public class TimeManager : MonoBehaviour
     }
 
     public string PauseReasonText() => PauseReasonLabel(PauseReasons);
+    public void AdvanceRealtimeSeconds(float seconds) => AdvanceElapsedSeconds(seconds, false);
 
-    public void AdvanceOneHourForTesting() => AdvanceHoursInternal(1f, true);
+    // 测试入口只豁免玩家主动暂停和未创建正式会话；选择、月末与失败仍然阻止推进。
+    public void AdvanceRealtimeSecondsForTesting(float seconds) => AdvanceElapsedSeconds(seconds, true);
+    public void AdvanceOneHourForTesting() => AdvanceProgressInternal(1f / 24f, true);
+    public void AdvanceOneDayForTesting() => AdvanceProgressInternal(1f - DayProgress, true);
+    public int AdvanceDaysForTesting(int days) => AdvanceDaysInternal(days, true);
+    public int AdvanceDays(int days) => AdvanceDaysInternal(days, false);
+    public int AdvanceMonthsForTesting(int months) =>
+        AdvanceDaysForTesting(Mathf.Max(0, months) * GameCalendarRules.DaysPerMonth);
 
-    public void AdvanceOneDayForTesting()
+    private int AdvanceDaysInternal(int days, bool testing)
     {
-        if (isAdvancingDay) { Debug.LogWarning("正在推进天数，忽略重复调用"); return; }
-        EnsureCurrentDayPrepared();
-        float hours = 24f - CurrentHour;
-        if (hours <= 0.0001f) hours = 24f;
-        AdvanceHoursInternal(hours, true);
-    }
-
-    public int AdvanceDaysForTesting(int days)
-    {
-        int requested = Mathf.Max(0, days);
         int before = CurrentDay;
-        for (int index = 0; index < requested; index++)
+        for (int index = 0; index < Mathf.Max(0, days); index++)
         {
-            PauseReasons &= ~PauseReason.MonthEnd;
-            AdvanceOneDayForTesting();
-            if (CurrentDay == before + index) break;
+            int previous = CurrentDay;
+            AdvanceProgressInternal(1f - DayProgress, testing);
+            if (CurrentDay == previous || HasSettlementFailed) break;
         }
         return CurrentDay - before;
     }
 
-    public int AdvanceMonthsForTesting(int months) =>
-        AdvanceDaysForTesting(Mathf.Max(0, months) * GameCalendarRules.DaysPerMonth);
+    public DailyScheduleState GetDailySchedule() =>
+        isAdvancingDay && !publishingCompletedDay ? dailySchedule : BuildDailySchedule(ActiveDay);
 
-    public DailyScheduleState GetDailySchedule() => dailySchedule;
-
-    public DiscipleDailySchedule GetSchedule(string characterId) =>
-        dailySchedule?.day == ActiveDay ? dailySchedule.Get(characterId) : null;
-
-    public string GetCurrentActivityLabel(string characterId)
+    public DiscipleDailySchedule GetSchedule(string characterId)
     {
-        Mission mission = NPCManager.Instance?.GetRuntime(characterId)?.CurrentMission;
-        if (mission != null && (mission.State == MissionState.Active || mission.State == MissionState.WaitingNode))
-            return mission.Data?.name ?? "执行任务";
-        return GetSchedule(characterId)?.ActivityAt(CurrentHour) ??
-               (CurrentHour < 6f || CurrentHour >= 20f ? "休息" : "自由活动");
+        if (isAdvancingDay && !publishingCompletedDay) return dailySchedule?.Get(characterId);
+        NPCRuntime npc = NPCManager.Instance?.GetRuntime(characterId);
+        return npc == null ? null : BuildScheduleEntry(npc, ActiveDay);
     }
+
+    public string GetCurrentActivityLabel(string characterId) =>
+        DiscipleCurrentStateBuilder.Build(NPCManager.Instance?.GetRuntime(characterId))?.currentActionDisplayName ?? "自由活动";
 
     public bool TryGetLockedActivity(string characterId, int day, out MonthlyActivityType activity,
         out string cultivationActionId)
     {
-        DiscipleDailySchedule entry = dailySchedule?.day == day ? dailySchedule.Get(characterId) : null;
+        DiscipleDailySchedule entry = isAdvancingDay && dailySchedule?.day == day
+            ? dailySchedule.Get(characterId) : null;
         if (entry == null)
         {
             activity = default;
@@ -168,132 +161,163 @@ public class TimeManager : MonoBehaviour
         return true;
     }
 
+    public DayOccupationSnapshot GetLockedOccupationSnapshot(string characterId, int day)
+    {
+        if (!isAdvancingDay || publishingCompletedDay || day != settlingDay ||
+            string.IsNullOrWhiteSpace(characterId)) return null;
+        return dayOccupations.TryGetValue(characterId, out DayOccupationSnapshot snapshot) ? snapshot : null;
+    }
+
     public WorldTimeSaveData CaptureWorldTime() => new WorldTimeSaveData
     {
-        currentHour = CurrentHour,
+        dayProgress = DayProgress,
         selectedSpeed = SelectedSpeed,
-        dayPrepared = dailySchedule?.day == ActiveDay,
-        dailySchedule = dailySchedule
+        pendingItemChanges = preAdvanceItemChanges.OrderBy(item => item.Key, StringComparer.Ordinal)
+            .Where(item => item.Value != 0).Select(item => new ItemDayChange
+            { itemId = item.Key, countChange = item.Value }).ToList()
     };
 
     public void RestoreWorldTime(WorldTimeSaveData state)
     {
+        Dictionary<string, int> restoredChanges = (state?.pendingItemChanges ?? new List<ItemDayChange>())
+            .ToDictionary(item => item.itemId, item => item.countChange, StringComparer.Ordinal);
+        dayOccupations.Clear();
         config = config ?? WorldTimeConfigLoader.Load();
-        CurrentHour = Mathf.Clamp(state?.currentHour ?? config.dayStartHour, 0f, 23.9999f);
+        DayProgress = Mathf.Clamp(state?.dayProgress ?? 0f, 0f, 0.999999f);
         float requestedSpeed = state?.selectedSpeed ?? 1f;
         SelectedSpeed = config.speedMultipliers.Any(value => Mathf.Approximately(value, requestedSpeed))
             ? requestedSpeed : 1f;
-        dailySchedule = state?.dayPrepared == true ? state.dailySchedule : null;
-        if (dailySchedule != null && dailySchedule.day != ActiveDay) dailySchedule = null;
+        dailySchedule = null;
+        isAdvancingDay = false;
+        publishingCompletedDay = false;
+        IsSavingCompletedDay = false;
+        preAdvanceItemChanges.Clear();
+        foreach (var change in restoredChanges) preAdvanceItemChanges.Add(change.Key, change.Value);
+        threatNotices.Clear();
         PauseReasons = PauseReason.Player | PauseReason.FlowState;
         NotifyTimeChanged();
     }
 
     public void ResetForNewGame()
     {
+        dayOccupations.Clear();
         config = config ?? WorldTimeConfigLoader.Load();
         CurrentDay = 0;
-        CurrentHour = config.dayStartHour;
+        DayProgress = 0f;
         SelectedSpeed = 1f;
         dailySchedule = null;
+        isAdvancingDay = false;
+        publishingCompletedDay = false;
+        IsSavingCompletedDay = false;
+        preAdvanceItemChanges.Clear();
+        threatNotices.Clear();
         UnreadDaySettlement = null;
         IsSettlementOpen = false;
         PauseReasons = PauseReason.Player | PauseReason.FlowState;
         NotifyTimeChanged();
     }
 
-    private void AdvanceHoursInternal(float gameHours, bool testing)
+    public void MarkSettlementFailed()
     {
-        if (gameHours <= 0f || isAdvancingDay) return;
+        IsSavingCompletedDay = false;
+        PauseReasons |= PauseReason.SettlementFailure | PauseReason.Player;
+        NotifyTimeChanged();
+    }
+
+    private void AdvanceElapsedSeconds(float seconds, bool testing)
+    {
+        if (seconds <= 0f || float.IsNaN(seconds) || float.IsInfinity(seconds)) return;
         config = config ?? WorldTimeConfigLoader.Load();
-        float remaining = gameHours;
+        AdvanceProgressInternal(seconds * SelectedSpeed / config.secondsPerDay, testing);
+    }
+
+    private void AdvanceProgressInternal(float progress, bool testing)
+    {
+        if (progress <= 0f || float.IsNaN(progress) || float.IsInfinity(progress) ||
+            isAdvancingDay || HasSettlementFailed) return;
+        float remaining = progress;
         int guard = 0;
-        while (remaining > 0.00001f && guard++ < 10000)
+        while (remaining > 0.000001f && guard++ < 10000)
         {
-            if (!testing)
+            SynchronizePauseReasons();
+            PauseReason blocking = testing
+                ? PauseReasons & ~(PauseReason.Player | PauseReason.FlowState) : PauseReasons;
+            if (blocking != PauseReason.None || (!testing && !CanWorldClockRun())) break;
+            float distance = 1f - DayProgress;
+            if (remaining + 0.000001f < distance)
             {
-                SynchronizePauseReasons();
-                if (IsPaused || !CanWorldClockRun()) break;
-            }
-            float nextHour = Mathf.Min(24f, Mathf.Floor(CurrentHour + 0.0001f) + 1f);
-            float distance = nextHour - CurrentHour;
-            if (remaining + 0.00001f < distance)
-            {
-                CurrentHour += remaining;
-                remaining = 0f;
+                int oldHour = Mathf.FloorToInt(CurrentHour);
+                DayProgress += remaining;
+                // 旧小时通知仅由日进度派生；不再承担锁定或收益职责。
+                if (Mathf.FloorToInt(CurrentHour) != oldHour)
+                    SafeInvoke(OnHourChanged, CurrentDateTime, "OnHourChanged");
                 NotifyTimeChanged();
                 break;
             }
-            if (Mathf.Approximately(nextHour, 24f) && !CanCrossMidnight(out string reason))
-            {
-                CurrentHour = Mathf.Min(23.999f, CurrentHour + Mathf.Max(0f, distance - 0.001f));
-                AutoPause(PauseReason.CriticalEvent, reason);
-                break;
-            }
-            CurrentHour = nextHour;
             remaining -= distance;
-            ProcessHourBoundary(Mathf.RoundToInt(nextHour));
+            if (!SettleActiveDay()) break;
         }
-    }
-
-    private void ProcessHourBoundary(int hour)
-    {
-        if (hour >= 24)
-        {
-            if (!SettleActiveDay()) return;
-            CurrentHour = 0f;
-            dailySchedule = null;
-            GameDateTime date = CurrentDateTime;
-            if (date.day == 1) SafeInvoke(OnMonthStarted, date, "OnMonthStarted");
-            SafeInvoke(OnHourChanged, date, "OnHourChanged");
-            NotifyTimeChanged();
-            return;
-        }
-        GameDateTime current = CurrentDateTime;
-        SafeInvoke(OnHourChanged, current, "OnHourChanged");
-        if (Mathf.Approximately(hour, config.dayStartHour)) PrepareCurrentDay();
-        if (Mathf.Approximately(hour, config.dayEndingHour)) SafeInvoke(OnDayEnding, current, "OnDayEnding");
-        NotifyTimeChanged();
     }
 
     private bool SettleActiveDay()
     {
-        if (isAdvancingDay) return false;
-        if (!CanCrossMidnight(out string reason))
-        {
-            AutoPause(PauseReason.CriticalEvent, reason);
-            return false;
-        }
+        if (isAdvancingDay || HasSettlementFailed || HasPendingChoices() ||
+            MountainOrders.IsMountain && MountainThreatRules.IsTerminal) return false;
+        int day = ActiveDay;
         try
         {
-            EnsureCurrentDayPrepared();
-            DayStartSnapshot before = CaptureDayStart();
-            CurrentDay++;
             isAdvancingDay = true;
-            Debug.Log($"完成第 {CurrentDay} 天结算");
+            settlingDay = day;
+            // 到期事件清理可能产生效果及自动保存，必须先进入整轮保存保护。
+            if (EventManager.Instance != null &&
+                !EventManager.Instance.PrepareForDayAdvance(CurrentDay, out string reason))
+            {
+                AutoPause(PauseReason.CriticalEvent, reason);
+                return false;
+            }
+            dayOccupations.Clear();
+            foreach (NPCRuntime npc in NPCManager.Instance?.GetLivingNPC() ?? Enumerable.Empty<NPCRuntime>())
+                dayOccupations[npc.CharacterId] = ActionOccupancyRules.Capture(npc, day);
+            dailySchedule = BuildDailySchedule(day);
+            DayStartSnapshot before = CaptureDayStart();
+            CurrentDay = day;
+            SafeInvoke(OnDayEnding, GameCalendarRules.FromActiveDay(day, 0f), "OnDayEnding");
 
-            List<DiscipleDayExecutionResult> executions = NPCManager.Instance?.ProcessDayWithResults() ??
+            List<DiscipleDayExecutionResult> executions = NPCManager.Instance?.ProcessDayWithResults(day) ??
                 new List<DiscipleDayExecutionResult>();
-            Cultivation4X.WorldMap.WorldMapContentEffects.ApplyDaily(CurrentDay);
-            MissionManager.Instance?.ProcessDay(CurrentDay);
-            ExternalThreatRules.ProcessDay(CurrentDay);
-            EventManager.Instance?.ProcessDay(CurrentDay);
+            bool mountain = MountainOrders.IsMountain;
+            if (!mountain) Cultivation4X.WorldMap.WorldMapContentEffects.ApplyDaily(day);
+            MissionManager.Instance?.ProcessDay(day);
+            if (WorldMapSession.Current?.generationSettings?.IsSectOpening == true)
+                SectFunctionalZoneRules.FinishLaborClearing(WorldMapSession.Progress);
+            if (mountain)
+                VillageEconomyRules.ProcessDay(PlayerManager.Instance.playerData.founding, WarehouseManager.Instance, day);
+            ExternalThreatRules.ProcessDay(day, executions);
+            if (!mountain) EventManager.Instance?.ProcessDay(day);
             NPCManager.Instance?.ApplyNightlyCultivationSettlement();
-            bool monthEnd = CurrentDay > 0 && CurrentDay % GameCalendarRules.DaysPerMonth == 0;
-            List<ResourceProductionRecord> monthlyProduction = monthEnd
-                ? ResourceManager.MonthUpdate(CurrentDay, CurrentDay / GameCalendarRules.DaysPerMonth)
+            bool monthEnd = day > 0 && day % GameCalendarRules.DaysPerMonth == 0;
+            List<ResourceProductionRecord> monthlyProduction = monthEnd && !mountain
+                ? ResourceManager.MonthUpdate(day, day / GameCalendarRules.DaysPerMonth)
                 : new List<ResourceProductionRecord>();
             UnreadDaySettlement = BuildSettlement(before, monthlyProduction, executions);
             UnreadDaySettlement.isMonthEnd = monthEnd;
-            UnreadDaySettlement.monthIndex = MonthlyPlanRules.MonthIndex(CurrentDay);
-            DiscipleDecisionManager.Instance?.ProcessSettledDay(CurrentDay);
-            GrowthFeedbackRules.ProcessSettledDay(PlayerManager.Instance?.playerData, CurrentDay, UnreadDaySettlement);
-            // 最终自动存档必须已经处于次日 00:00，不能写入 24:00 或上一日锁定日程。
-            CurrentHour = 0f;
+            UnreadDaySettlement.monthIndex = MonthlyPlanRules.MonthIndex(day);
+            if (!mountain) DiscipleDecisionManager.Instance?.ProcessSettledDay(day);
+            GrowthFeedbackRules.ProcessSettledDay(PlayerManager.Instance?.playerData, day, UnreadDaySettlement);
+            PlayerManager.Instance?.EvaluateFoundingCompletion();
+            DayProgress = 0f;
             dailySchedule = null;
-            isAdvancingDay = false;
-            SaveManager.Instance?.AutoSave();
-            SafeInvoke(OnDayPassed, CurrentDay, "OnDayPassed");
+            IsSavingCompletedDay = true;
+            try
+            {
+                if (SaveManager.Instance != null && !SaveManager.Instance.SaveAfterSettlement())
+                    throw new InvalidOperationException("完整日结保存失败");
+            }
+            finally { IsSavingCompletedDay = false; }
+
+            // 保存后的通知展示次日计划，但整轮仍保持防重入与禁止中途写盘。
+            publishingCompletedDay = true;
+            SafeInvoke(OnDayPassed, day, "OnDayPassed");
             SafeInvoke(OnDayEnded, UnreadDaySettlement, "OnDayEnded");
             SafeInvoke(OnDaySettlementReady, UnreadDaySettlement, "OnDaySettlementReady");
             if (monthEnd)
@@ -301,105 +325,104 @@ public class TimeManager : MonoBehaviour
                 AutoPause(PauseReason.MonthEnd, "月结待确认");
                 SafeInvoke(OnMonthEnded, UnreadDaySettlement, "OnMonthEnded");
             }
-            if (EventManager.Instance?.HasCriticalInbox == true)
-                AutoPause(PauseReason.CriticalEvent, "存在尚未处理的关键事件");
+            if (HasPendingChoices()) AutoPause(PauseReason.CriticalEvent, "请先处理事件或任务选择");
+            SafeInvoke(OnDayStarted, CurrentDateTime, "OnDayStarted");
+            if (CurrentDateTime.day == 1) SafeInvoke(OnMonthStarted, CurrentDateTime, "OnMonthStarted");
+            SafeInvoke(OnHourChanged, CurrentDateTime, "OnHourChanged");
+            NotifyTimeChanged();
+            Debug.Log($"完成第 {day} 天结算");
             return true;
         }
         catch (Exception exception)
         {
-            PauseReasons |= PauseReason.SettlementFailure | PauseReason.Player;
+            MarkSettlementFailed();
             Debug.LogError($"日结失败，世界时间已暂停，请读取上一份完整存档: {exception}");
             return false;
         }
         finally
         {
+            dayOccupations.Clear();
+            dailySchedule = null;
+            IsSavingCompletedDay = false;
+            publishingCompletedDay = false;
             isAdvancingDay = false;
         }
     }
 
-    private bool CanCrossMidnight(out string reason)
-    {
-        if (IsSettlementOpen) { reason = "请先关闭结算窗口"; return false; }
-        if (EventManager.Instance != null && !EventManager.Instance.PrepareForDayAdvance(CurrentDay, out reason))
-            return false;
-        reason = null;
-        return true;
-    }
+    private static bool HasPendingChoices() =>
+        EventManager.Instance?.GetInbox().Count > 0 || EventManager.Instance?.GetActiveEvent() != null ||
+        MissionManager.Instance?.GetActiveMissions().Any(mission => mission?.State == MissionState.WaitingNode) == true;
 
-    private void EnsureCurrentDayPrepared()
+    private DailyScheduleState BuildDailySchedule(int day)
     {
-        if (!CanWorldClockRun() || CurrentHour < config.dayStartHour || dailySchedule?.day == ActiveDay) return;
-        PrepareCurrentDay();
-    }
-
-    private void PrepareCurrentDay()
-    {
-        if (dailySchedule?.day == ActiveDay) return;
-        DailyScheduleState state = new DailyScheduleState { day = ActiveDay };
-        DiscipleAIConfig aiConfig = null;
-        IdentityDefinition sectDutyIdentity = null;
+        DailyScheduleState state = new DailyScheduleState { day = day };
         foreach (NPCRuntime npc in NPCManager.Instance?.GetLivingNPC() ?? Enumerable.Empty<NPCRuntime>())
         {
-            if (npc?.Character == null || string.IsNullOrWhiteSpace(npc.CharacterId)) continue;
-            MonthlyActivityType activity = MonthlyPlanRules.ActivityFor(npc, ActiveDay);
-            Mission mission = npc.CurrentMission;
-            DiscipleDailySchedule entry = new DiscipleDailySchedule
-            {
-                characterId = npc.CharacterId,
-                activity = activity,
-                missionOccupied = mission != null &&
-                    (mission.State == MissionState.Active || mission.State == MissionState.WaitingNode)
-            };
-            if (entry.missionOccupied)
-            {
-                entry.segments.Add(Segment(config.dayStartHour, config.dayEndingHour, mission.Data?.id,
-                    mission.Data?.name ?? "执行任务"));
-            }
-            else if (activity == MonthlyActivityType.Training)
-            {
-                entry.cultivationActionId = DailyCultivationSimulator.SelectActionId(npc, ActiveDay);
-                entry.segments.Add(Segment(6f, 11f, "absorb_aura", "吸收天地灵气"));
-                entry.segments.Add(Segment(11f, 18f, entry.cultivationActionId,
-                    DailyCultivationSimulator.ActionName(entry.cultivationActionId)));
-                entry.segments.Add(Segment(18f, 20f, "cultivation_recovery", "调息"));
-            }
-            else if (activity == MonthlyActivityType.SectDuty)
-            {
-                if (aiConfig == null)
-                {
-                    aiConfig = DiscipleAIConfigLoader.Load();
-                    sectDutyIdentity = aiConfig.Identities.FirstOrDefault(item => item != null && item.autonomyEnabled);
-                }
-                SectDutyDecision preview = SectDutyResolver.Resolve(npc, ActiveDay, aiConfig, sectDutyIdentity,
-                    PlayerManager.Instance?.playerData, Cultivation4X.WorldMap.WorldMapSession.Current,
-                    Cultivation4X.WorldMap.WorldMapSession.Progress);
-                string actionId = preview?.Action?.id ?? "sect_general_maintenance";
-                string targetName = preview?.Zone == null ? null :
-                    Cultivation4X.WorldMap.SectFunctionalZoneRules.DisplayName(
-                        Cultivation4X.WorldMap.WorldMapSession.Current, preview.Zone);
-                string actionName = preview?.Action?.displayName ?? "日常宗门维护";
-                string label = string.IsNullOrWhiteSpace(targetName) ? actionName : $"{actionName} · {targetName}";
-                entry.segments.Add(Segment(6f, 18f, actionId, label));
-                entry.segments.Add(Segment(18f, 20f, "sect_duty_handover", "整理交接"));
-            }
-            else
-            {
-                entry.segments.Add(Segment(6f, 12f, "free_activity", "自由活动"));
-                entry.segments.Add(Segment(12f, 18f, "free_rest", "游历休整"));
-                entry.segments.Add(Segment(18f, 20f, "free_reflection", "自省"));
-            }
-            state.disciples.Add(entry);
+            DiscipleDailySchedule entry = BuildScheduleEntry(npc, day);
+            if (entry != null) state.disciples.Add(entry);
         }
-        dailySchedule = state;
-        SafeInvoke(OnDayStarted, CurrentDateTime, "OnDayStarted");
-        NotifyTimeChanged();
+        return state;
     }
 
-    private static DailyScheduleSegment Segment(float start, float end, string actionId, string label) =>
-        new DailyScheduleSegment { startHour = start, endHour = end, actionId = actionId, label = label };
+    private static DiscipleDailySchedule BuildScheduleEntry(NPCRuntime npc, int day)
+    {
+        if (npc?.Character == null || string.IsNullOrWhiteSpace(npc.CharacterId)) return null;
+        MonthlyActivityType activity = MountainOrders.IsMountain ? MonthlyActivityType.Free : MonthlyPlanRules.ActivityFor(npc, day);
+        ActionOccupancyResult occupation = ActionOccupancyRules.Query(npc, day);
+        Mission mission = occupation.Mission;
+        DiscipleDailySchedule entry = new DiscipleDailySchedule
+        {
+            characterId = npc.CharacterId,
+            activity = activity,
+            missionOccupied = occupation.Kind == ActionOccupancyKind.Mission
+        };
+        string actionId;
+        string label;
+        if (occupation.Kind == ActionOccupancyKind.ThreatResponse)
+        {
+            actionId = "threat_response";
+            label = "应战";
+        }
+        else if (entry.missionOccupied)
+        {
+            actionId = mission.Data?.id;
+            label = mission.Data?.name ?? "执行任务";
+        }
+        else if (occupation.OccupiesDay)
+        {
+            actionId = "recovery";
+            label = occupation.Reason;
+        }
+        else if (activity == MonthlyActivityType.Training)
+        {
+            actionId = entry.cultivationActionId = DailyCultivationSimulator.SelectActionId(npc, day);
+            label = DailyCultivationSimulator.ActionName(actionId);
+        }
+        else if (activity == MonthlyActivityType.SectDuty)
+        {
+            DiscipleAIConfig aiConfig = DiscipleAIConfigLoader.Load();
+            IdentityDefinition identity = aiConfig.Identities.FirstOrDefault(item => item != null && item.autonomyEnabled);
+            SectDutyDecision preview = SectDutyResolver.Resolve(npc, day, aiConfig, identity,
+                PlayerManager.Instance?.playerData, WorldMapSession.Current, WorldMapSession.Progress);
+            actionId = preview?.Action?.id ?? "sect_general_maintenance";
+            string targetName = preview?.Zone == null ? null :
+                SectFunctionalZoneRules.DisplayName(WorldMapSession.Current, preview.Zone);
+            string actionName = preview?.Action?.displayName ?? "日常宗门维护";
+            label = string.IsNullOrWhiteSpace(targetName) ? actionName : $"{actionName} · {targetName}";
+        }
+        else
+        {
+            actionId = "free_day";
+            label = "自由活动";
+        }
+        entry.segments.Add(new DailyScheduleSegment
+            { startHour = 0f, endHour = 24f, actionId = actionId, label = label });
+        return entry;
+    }
 
     private bool CanWorldClockRun()
     {
+        if (MountainOrders.IsMountain && MountainThreatRules.IsTerminal) return false;
         if (SaveManager.Instance == null || !SaveManager.Instance.IsInitializationComplete ||
             !SaveManager.Instance.HasGameSession) return false;
         if (GameFlowStateManager.Instance == null || GameFlowStateManager.Instance.Current != GameFlowState.WorldMap)
@@ -409,15 +432,17 @@ public class TimeManager : MonoBehaviour
 
     private void SynchronizePauseReasons()
     {
+        PauseReason previous = PauseReasons;
         if (CanWorldClockRun()) PauseReasons &= ~PauseReason.FlowState;
         else PauseReasons |= PauseReason.FlowState;
-        if (EventManager.Instance?.HasCriticalInbox == true)
+        if (HasPendingChoices())
         {
             if ((PauseReasons & PauseReason.CriticalEvent) == 0)
                 PauseReasons |= PauseReason.Player;
             PauseReasons |= PauseReason.CriticalEvent;
         }
         else PauseReasons &= ~PauseReason.CriticalEvent;
+        if (previous != PauseReasons) NotifyTimeChanged();
     }
 
     private void AutoPause(PauseReason reason, string message)
@@ -430,7 +455,7 @@ public class TimeManager : MonoBehaviour
     private static string PauseReasonLabel(PauseReason reasons)
     {
         if ((reasons & PauseReason.SettlementFailure) != 0) return "日结失败，请读档";
-        if ((reasons & PauseReason.CriticalEvent) != 0) return "请先处理关键事件";
+        if ((reasons & PauseReason.CriticalEvent) != 0) return "请先处理事件或任务选择";
         if ((reasons & PauseReason.MonthEnd) != 0) return "请先查看月结";
         if ((reasons & PauseReason.FlowState) != 0) return "当前流程不运行世界时间";
         return (reasons & PauseReason.Player) != 0 ? "已暂停" : null;
@@ -452,7 +477,9 @@ public class TimeManager : MonoBehaviour
     {
         if (isAdvancingDay || string.IsNullOrWhiteSpace(itemId) || countChange == 0) return;
         preAdvanceItemChanges.TryGetValue(itemId, out int current);
-        preAdvanceItemChanges[itemId] = current + countChange;
+        int next = checked(current + countChange);
+        if (next == 0) preAdvanceItemChanges.Remove(itemId);
+        else preAdvanceItemChanges[itemId] = next;
     }
 
     public void RecordThreatNotice(string notice)
@@ -630,7 +657,8 @@ public class TimeManager : MonoBehaviour
 
     public void RestoreDay(int day)
     {
+        dayOccupations.Clear();
         CurrentDay = Mathf.Max(0, day);
-        if (dailySchedule != null && dailySchedule.day != ActiveDay) dailySchedule = null;
+        dailySchedule = null;
     }
 }

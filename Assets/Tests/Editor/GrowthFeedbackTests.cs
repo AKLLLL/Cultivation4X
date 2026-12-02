@@ -17,6 +17,7 @@ public class GrowthFeedbackTests
         objects.Clear();
         TimeManager.Instance = null;
         NPCManager.Instance = null;
+        PlayerManager.Instance = null;
     }
 
     [Test]
@@ -288,6 +289,34 @@ public class GrowthFeedbackTests
         Assert.That(player.growthFeedback.reports.Last().monthIndex, Is.EqualTo(13));
     }
 
+    [TestCase(true)]
+    [TestCase(false)]
+    public void ThreatResponseDay_IsCountedSeparatelyEvenWhenPreparationIsCancelled(bool executed)
+    {
+        PlayerData player = new PlayerData();
+        for (int day = 1; day <= 30; day++)
+        {
+            DaySettlementSummary summary = Summary(day,
+                day == 1 ? DiscipleActivityKind.ThreatResponse : DiscipleActivityKind.Free,
+                MonthlyActivityType.Training, 0f);
+            if (day == 1)
+            {
+                summary.discipleResults[0].executed = executed;
+                summary.discipleResults[0].actionId = executed ? "threat_response" : "threat_response_cancelled";
+                summary.discipleResults[0].actionDisplayName = executed ? "应战" : "应战准备取消";
+            }
+            GrowthFeedbackRules.ProcessSettledDay(player, day, summary);
+        }
+        PlayerData restored = JsonConvert.DeserializeObject<PlayerData>(JsonConvert.SerializeObject(player));
+        DiscipleMonthlyStats stats = restored.growthFeedback.reports.Single().disciples.Single();
+        Assert.AreEqual(30, stats.plannedTrainingDays);
+        Assert.AreEqual(1, stats.threatResponseDays);
+        Assert.AreEqual(29, stats.actualFreeDays);
+        Assert.AreEqual(0, stats.actualTrainingDays + stats.actualSectDutyDays + stats.missionDays + stats.recoveryDays);
+        Assert.AreEqual(0f, stats.naqiGain);
+        Assert.AreEqual(stats.settledDays, stats.threatResponseDays + stats.actualFreeDays);
+    }
+
     [Test]
     public void Reports_FinalizeExactlyAtThirtySixtyAndNinetyDays()
     {
@@ -488,37 +517,27 @@ public class GrowthFeedbackTests
     }
 
     [Test]
-    public void CurrentState_UsesLockedSegmentThenMissionOverrideAndRecovery()
+    public void CurrentState_UsesCurrentPlanThenMissionOverrideAndRecovery()
     {
         GameObject timeObject = new GameObject("GrowthTime");
         objects.Add(timeObject);
         TimeManager time = timeObject.AddComponent<TimeManager>();
         TimeManager.Instance = time;
-        time.RestoreWorldTime(new WorldTimeSaveData
+        time.RestoreWorldTime(new WorldTimeSaveData { dayProgress = 0.9f, selectedSpeed = 1f });
+        GameObject playerObject = new GameObject("GrowthPlayer");
+        objects.Add(playerObject);
+        PlayerManager player = playerObject.AddComponent<PlayerManager>();
+        PlayerManager.Instance = player;
+        MonthlyPlanTemplate plan = new MonthlyPlanTemplate
         {
-            currentHour = 14f, selectedSpeed = 1f, dayPrepared = true,
-            dailySchedule = new DailyScheduleState
-            {
-                day = 1,
-                disciples = new List<DiscipleDailySchedule>
-                {
-                    new DiscipleDailySchedule
-                    {
-                        characterId = "disciple", activity = MonthlyActivityType.Training,
-                        cultivationActionId = "meditate_refine",
-                        segments = new List<DailyScheduleSegment>
-                        {
-                            new DailyScheduleSegment { startHour = 11f, endHour = 18f,
-                                actionId = "meditate_refine", label = "打坐炼化" }
-                        }
-                    }
-                }
-            }
-        });
+            id = "current_plan", name = "当前计划", discipleIds = new List<string> { "disciple" },
+            days = Enumerable.Repeat(MonthlyActivityType.Training, 30).ToList()
+        };
+        player.playerData.monthlyPlanTemplates = new List<MonthlyPlanTemplate> { plan };
         NPCRuntime npc = Runtime("disciple");
         DiscipleCurrentState current = DiscipleCurrentStateBuilder.Build(npc);
         Assert.That(current.actualActivity, Is.EqualTo(DiscipleActivityKind.Training));
-        Assert.That(current.currentActionId, Is.EqualTo("meditate_refine"));
+        Assert.That(DailyCultivationSimulator.IsActionId(current.currentActionId), Is.True);
 
         Mission mission = new Mission(new MissionData
         {
@@ -536,20 +555,18 @@ public class GrowthFeedbackTests
         npc.CurrentMission = null;
         npc.Character.health = HealthState.SeriousInjury;
         npc.SetState(NPCState.Injured, 3);
-        current = DiscipleCurrentStateBuilder.Build(npc);
-        Assert.That(current.actualActivity, Is.EqualTo(DiscipleActivityKind.Recovery));
-
+        Assert.That(DiscipleCurrentStateBuilder.Build(npc).actualActivity, Is.EqualTo(DiscipleActivityKind.Recovery));
         npc.Character.health = HealthState.Healthy;
         npc.SetState(NPCState.Idle, 0);
-        time.RestoreWorldTime(Schedule(MonthlyActivityType.SectDuty, "sect_duty_work", "宗门劳作"));
+        MonthlyPlanRules.TrySetDay(plan, 1, MonthlyActivityType.SectDuty, out _);
         current = DiscipleCurrentStateBuilder.Build(npc);
         Assert.That(current.actualActivity, Is.EqualTo(DiscipleActivityKind.SectDuty));
-        Assert.That(current.currentActionId, Is.EqualTo("sect_duty_work"));
 
-        time.RestoreWorldTime(Schedule(MonthlyActivityType.Free, "free_rest", "游历休整"));
+        MonthlyPlanRules.TrySetDay(plan, 1, MonthlyActivityType.Free, out _);
         current = DiscipleCurrentStateBuilder.Build(npc);
         Assert.That(current.actualActivity, Is.EqualTo(DiscipleActivityKind.Free));
-        Assert.That(current.currentActionId, Is.EqualTo("free_rest"));
+        Assert.That(current.currentActionId, Is.EqualTo("free_day"));
+        Assert.That(time.DayProgress, Is.EqualTo(0.9f));
     }
 
     [Test]
@@ -590,28 +607,6 @@ public class GrowthFeedbackTests
             }
         };
     }
-
-    private static WorldTimeSaveData Schedule(MonthlyActivityType activity, string actionId, string label) =>
-        new WorldTimeSaveData
-        {
-            currentHour = 14f, selectedSpeed = 1f, dayPrepared = true,
-            dailySchedule = new DailyScheduleState
-            {
-                day = 1,
-                disciples = new List<DiscipleDailySchedule>
-                {
-                    new DiscipleDailySchedule
-                    {
-                        characterId = "disciple", activity = activity,
-                        segments = new List<DailyScheduleSegment>
-                        {
-                            new DailyScheduleSegment { startHour = 6f, endHour = 20f,
-                                actionId = actionId, label = label }
-                        }
-                    }
-                }
-            }
-        };
 
     private NPCManager AddNpcManager(IEnumerable<CharacterState> states)
     {

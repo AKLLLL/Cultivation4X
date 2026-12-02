@@ -1,0 +1,19 @@
+{
+  "id": "founding_inheritance_study",
+  "name": "整理传承",
+  "description": "派一名弟子整理洞府中的残存玉简与石刻，三日后增加10%传承整理进度，无物资消耗。传承整理达到100%后不再开放。",
+  "missionType": "Sect",
+  "missionRank": 0,
+  "isPlayerAssignable": true,
+  "isStoryAction": true,
+  "foundingAction": "None",
+  "foundingTargetId": "inheritance_preparation",
+  "needDays": 3,
+  "inheritancePreparationReward": 10,
+  "itemCosts": [],
+  "itemRewards": [],
+  "requiredAttack": 0,
+  "requiredIntelligence": 0,
+  "requiredCombatPower": 0,
+  "nodes": []
+}

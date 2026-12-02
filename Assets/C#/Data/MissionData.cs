@@ -20,6 +20,8 @@ public class MissionData
     public FacilityType requiredFacility;
     public List<ItemReward> itemCosts = new List<ItemReward>();
     public bool isFacilityAction;
+    /// <summary>此配方按原开放条件可见时，替代同设施中指定的普通配方入口。</summary>
+    public string replacesRecipeId;
     public bool isStoryAction;
     public bool isMajorExperience;
     public FoundingActionKind foundingAction;
@@ -31,6 +33,8 @@ public class MissionData
     // 完成所需天数
     public int needDays;
     public float techniqueUnderstandingReward;
+    /// <summary>成功交付奖励后增加的宗门传承整理进度；零表示不提供该收益。</summary>
+    public int inheritancePreparationReward;
     //物品奖励
     public List<ItemReward> itemRewards;
     // 所需力量

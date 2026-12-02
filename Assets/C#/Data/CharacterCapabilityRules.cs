@@ -24,7 +24,7 @@ public static class CharacterCapabilityRules
     public static int CalculateCombatPower(NPCRuntime npc, int equipmentBonus = 0)
     {
         if (npc == null) return 0;
-        return CombatPowerCalculator.Calculate(new CombatPowerInput
+        int basePower = CombatPowerCalculator.Calculate(new CombatPowerInput
         {
             attack = npc.Attack,
             agility = npc.Agility,
@@ -35,6 +35,18 @@ public static class CharacterCapabilityRules
             techniqueBonus = 0,
             artifactBonus = equipmentBonus
         });
+        return (int)Math.Min(int.MaxValue, (long)basePower + CalculateCultivationCombatPower(npc));
+    }
+
+    /// <summary>炼气成长的派生贡献；不写回基础属性，跨层进度保持连续。</summary>
+    public static int CalculateCultivationCombatPower(NPCRuntime npc)
+    {
+        if (npc?.Character == null || npc.Realm != CultivationRealm.QiRefining) return 0;
+        int layer = Mathf.Clamp(npc.RealmLayer, 1, 3);
+        float progress = npc.Character.naqiProgress;
+        if (float.IsNaN(progress) || float.IsInfinity(progress)) progress = 0f;
+        progress = Mathf.Clamp(progress, 0f, 100f);
+        return Mathf.FloorToInt(20f * (layer - 1 + progress / 100f));
     }
 
     public static int CalculateCandidateCombatPower(FounderCandidateData candidate)

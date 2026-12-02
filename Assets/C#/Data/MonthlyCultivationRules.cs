@@ -17,6 +17,7 @@ public class MonthlyPlanTemplate
 
 public static class MonthlyPlanRules
 {
+    public static event Action OnPlansChanged;
     public const int DaysPerMonth = GameCalendarRules.DaysPerMonth;
     public static int MonthIndex(int day) => day <= 0 ? 1 : (day - 1) / DaysPerMonth + 1;
     public static int DayOfMonth(int day) => day <= 0 ? 0 : (day - 1) % DaysPerMonth + 1;
@@ -46,6 +47,7 @@ public static class MonthlyPlanRules
             days = Enumerable.Repeat(MonthlyActivityType.Free, DaysPerMonth).ToList()
         };
         player.monthlyPlanTemplates.Add(template);
+        OnPlansChanged?.Invoke();
         return template;
     }
 
@@ -56,6 +58,7 @@ public static class MonthlyPlanRules
         Normalize(source);
         MonthlyPlanTemplate copy = CreateTemplate($"{source.name} 副本");
         if (copy != null) copy.days = new List<MonthlyActivityType>(source.days);
+        if (copy != null) OnPlansChanged?.Invoke();
         return copy;
     }
 
@@ -64,6 +67,7 @@ public static class MonthlyPlanRules
         MonthlyPlanTemplate template = GetTemplate(templateId);
         if (template == null || string.IsNullOrWhiteSpace(name)) return false;
         template.name = name.Trim();
+        OnPlansChanged?.Invoke();
         return true;
     }
 
@@ -71,7 +75,9 @@ public static class MonthlyPlanRules
     {
         PlayerData player = PlayerManager.Instance?.playerData;
         MonthlyPlanTemplate template = GetTemplate(templateId);
-        return player?.monthlyPlanTemplates != null && template != null && player.monthlyPlanTemplates.Remove(template);
+        bool removed = player?.monthlyPlanTemplates != null && template != null && player.monthlyPlanTemplates.Remove(template);
+        if (removed) OnPlansChanged?.Invoke();
+        return removed;
     }
 
     public static bool BindDisciple(string templateId, string characterId)
@@ -84,13 +90,16 @@ public static class MonthlyPlanRules
             template.discipleIds.RemoveAll(id => id == characterId);
         }
         target.discipleIds.Add(characterId);
+        OnPlansChanged?.Invoke();
         return true;
     }
 
     public static bool UnbindDisciple(string templateId, string characterId)
     {
         MonthlyPlanTemplate template = GetTemplate(templateId);
-        return template?.discipleIds != null && template.discipleIds.Remove(characterId);
+        bool removed = template?.discipleIds != null && template.discipleIds.Remove(characterId);
+        if (removed) OnPlansChanged?.Invoke();
+        return removed;
     }
 
     public static MonthlyActivityType ActivityFor(NPCRuntime npc, int day) => ActivityFor(npc?.CharacterId, day);
@@ -122,6 +131,7 @@ public static class MonthlyPlanRules
         { reason = "日期或活动类型无效"; return false; }
         Normalize(plan);
         plan.days[dayOfMonth - 1] = activity;
+        OnPlansChanged?.Invoke();
         reason = null;
         return true;
     }
@@ -130,6 +140,7 @@ public static class MonthlyPlanRules
     {
         if (plan == null || !Enum.IsDefined(typeof(MonthlyActivityType), activity)) return;
         plan.days = Enumerable.Repeat(activity, DaysPerMonth).ToList();
+        OnPlansChanged?.Invoke();
     }
 
     public static void ApplyTemplate(MonthlyPlanTemplate plan, int trainingDays = 15, int dutyDays = 6)
@@ -148,6 +159,7 @@ public static class MonthlyPlanRules
             plan.days.Add(actualTraining < expectedTraining ? MonthlyActivityType.Training :
                 actualDuty < expectedDuty ? MonthlyActivityType.SectDuty : MonthlyActivityType.Free);
         }
+        OnPlansChanged?.Invoke();
     }
 
     public static bool CanStartAutonomousMission(NPCRuntime npc, int needDays, int decisionDay, out string reason)
@@ -295,7 +307,8 @@ public static class DailyCultivationSimulator
         float gain = consumed * action.cultivationEfficiency * refining * resultMultiplier * fatigueEfficiency *
                      FacilityRules.TrainingMultiplier(trainingRoomAvailable);
         if (state.realmLayer >= 3 && state.naqiProgress >= 100f) gain = 0f;
-        float actualGain = RealmProgressionRules.AddNaqi(npc, gain, day);
+        float ningluBonus = NingluTrainingRules.TakeScheduledDose(npc, day, gain);
+        float actualGain = RealmProgressionRules.AddNaqi(npc, gain + ningluBonus, day);
         float controlGain = action.auraControlGain * (outcome == CultivationActionOutcome.Failed ? 0.25f : outcome == CultivationActionOutcome.Excellent ? 1.5f : 1f);
         state.auraControl = Mathf.Clamp(state.auraControl + controlGain, 0f, 100f);
         state.fatigue = Mathf.Clamp(state.fatigue + action.fatigueGain, 0f, 100f);
@@ -304,7 +317,7 @@ public static class DailyCultivationSimulator
         {
             npcId = npc.CharacterId, date = day, absorbedAura = absorbed, consumedAura = consumed,
             selectedActionId = action.id, selectedActionName = action.displayName, outcome = outcome,
-            naqiGain = actualGain, auraControlGain = controlGain, fatigueChange = state.fatigue - fatigueBefore,
+            naqiGain = actualGain, ningluBonus = ningluBonus, auraControlGain = controlGain, fatigueChange = state.fatigue - fatigueBefore,
             layerBefore = layerBefore, layerAfter = state.realmLayer,
             eventDescription = $"{action.displayName}：{(outcome == CultivationActionOutcome.Failed ? "受挫" : outcome == CultivationActionOutcome.Excellent ? "优秀" : "完成")}，纳气 +{actualGain:0.00}%"
         };

@@ -1,0 +1,15 @@
+{
+  "itemId": "village_grain",
+  "itemName": "村粮",
+  "description": "农田按月收获，住房和粮食充足时村寨人口增长。",
+  "itemType": "Resource",
+  "tags": [
+    "warehouse_capacity_exempt",
+    "mundane_resource"
+  ],
+  "quality": "Normal",
+  "rank": 1,
+  "price": 0,
+  "stackable": true,
+  "maxStack": 999
+}

@@ -150,10 +150,71 @@ public class SectFoundingIntegrationTests
         Assert.DoesNotThrow(() => SaveManager.ValidateWorldMapState(restored));
         Assert.AreEqual("玄霄宗", restored.sect.sectName);
         Assert.AreEqual("玄霄宗", restored.sect.founding.pendingSectName);
+        GameState invalidCapability = JsonConvert.DeserializeObject<GameState>(JsonConvert.SerializeObject(state));
+        invalidCapability.activeMissions.Add(new MissionSaveData
+        {
+            missionId = "founding_village_help", hasCapabilitySnapshot = true,
+            cultivationCombatPowerContribution = 61
+        });
+        Assert.Throws<InvalidDataException>(() => SaveManager.ValidateWorldMapState(invalidCapability));
+        invalidCapability.activeMissions[0].cultivationCombatPowerContribution = 1;
+        invalidCapability.activeMissions[0].hasCapabilitySnapshot = false;
+        Assert.Throws<InvalidDataException>(() => SaveManager.ValidateWorldMapState(invalidCapability));
+        GameState invalidNode = JsonConvert.DeserializeObject<GameState>(JsonConvert.SerializeObject(state));
+        invalidNode.activeMissions.Add(new MissionSaveData
+        {
+            missionId = "founding_village_help", state = MissionState.WaitingNode,
+            assignedCharacterId = state.characters[0].characterId, currentNodeIndex = 0
+        });
+        Assert.Throws<InvalidDataException>(() => SaveManager.ValidateWorldMapState(invalidNode),
+            "无节点的任务不能恢复为WaitingNode，否则全局暂停将无法解除");
+        GameState pendingDefense = JsonConvert.DeserializeObject<GameState>(JsonConvert.SerializeObject(state));
+        pendingDefense.sect.founding.externalThreat = new ActiveThreatState
+        {
+            threatId = ExternalThreatRules.QingshiThreatId, status = ExternalThreatStatus.Active,
+            responseDay = 1, selectedPlan = CombatPlanType.HeadOn,
+            selectedCharacterIds = new List<string> { state.characters[0].characterId }
+        };
+        Assert.DoesNotThrow(() => SaveManager.ValidateWorldMapState(pendingDefense));
+        pendingDefense = JsonConvert.DeserializeObject<GameState>(JsonConvert.SerializeObject(pendingDefense));
+        Assert.DoesNotThrow(() => SaveManager.ValidateWorldMapState(pendingDefense));
+        pendingDefense.sect.founding.externalThreat.responseDay = 0;
+        Assert.Throws<InvalidDataException>(() => SaveManager.ValidateWorldMapState(pendingDefense));
+        pendingDefense.sect.founding.externalThreat.responseDay = 1;
+        pendingDefense.sect.founding.externalThreat.selectedCharacterIds.Add(state.characters[0].characterId);
+        Assert.Throws<InvalidDataException>(() => SaveManager.ValidateWorldMapState(pendingDefense));
         Assert.AreEqual(player.playerData.founding.selectedWorldCellIndex,
             restored.worldMapProgress.mapSites.Single(site => site.siteType == MapSiteType.SectBase).cellIndex);
         Assert.AreEqual(state.worldMap.pointsOfInterest.Select(point => point.cellIndex),
             restored.worldMap.pointsOfInterest.Select(point => point.cellIndex));
+
+        GameState milestones = JsonConvert.DeserializeObject<GameState>(JsonConvert.SerializeObject(state));
+        milestones.sect.founding.firstLaborDeliveryDay = 1;
+        milestones.sect.founding.firstGrowthAppliedDay = 1;
+        milestones.sect.founding.firstGrowthAppliedCharacterId = milestones.sect.founding.selectedFounderIds[0];
+        Assert.DoesNotThrow(() => SaveManager.ValidateWorldMapState(milestones));
+        GameState milestoneCopy = JsonConvert.DeserializeObject<GameState>(JsonConvert.SerializeObject(milestones));
+        Assert.That(milestoneCopy.sect.founding.firstLaborDeliveryDay, Is.EqualTo(1));
+        Assert.That(milestoneCopy.sect.founding.firstGrowthAppliedCharacterId,
+            Is.EqualTo(milestones.sect.founding.firstGrowthAppliedCharacterId));
+        GameState completed = JsonConvert.DeserializeObject<GameState>(JsonConvert.SerializeObject(milestones));
+        completed.sect.founding.completed = true;
+        completed.sect.founding.stage = FoundingStage.Completed;
+        completed.sect.founding.village.relation = 0;
+        completed.sect.founding.village.totalLabor = 0;
+        completed.sect.availableFacilities.Clear();
+        Assert.DoesNotThrow(() => SaveManager.ValidateWorldMapState(completed), "完成后当前困难不能否定历史成果");
+        completed.sect.founding.firstLaborDeliveryDay = -1;
+        Assert.Throws<InvalidDataException>(() => SaveManager.ValidateWorldMapState(completed));
+        completed.sect.founding.firstLaborDeliveryDay = 1;
+        completed.sect.founding.firstGrowthAppliedDay = -1;
+        completed.sect.founding.firstGrowthAppliedCharacterId = null;
+        Assert.Throws<InvalidDataException>(() => SaveManager.ValidateWorldMapState(completed));
+        milestoneCopy.sect.founding.firstLaborDeliveryDay = 2;
+        Assert.Throws<InvalidDataException>(() => SaveManager.ValidateWorldMapState(milestoneCopy));
+        milestoneCopy.sect.founding.firstLaborDeliveryDay = 1;
+        milestoneCopy.sect.founding.firstGrowthAppliedCharacterId = "not_a_founder";
+        Assert.Throws<InvalidDataException>(() => SaveManager.ValidateWorldMapState(milestoneCopy));
 
         GameState missingFounding = JsonConvert.DeserializeObject<GameState>(
             JsonConvert.SerializeObject(state));

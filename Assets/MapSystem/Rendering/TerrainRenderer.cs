@@ -115,6 +115,14 @@ namespace Cultivation4X.WorldMap
         private float initialVisibleHexes;
         private int initialFocusCellIndex = -1;
         private WorldMap map;
+        private bool UsesFlatTerrain => map?.generationSettings?.UsesFlatTerrain == true;
+        private const float MinimumFlatSize = 2.5f;
+        private float MaximumFlatSize(Camera camera)
+        {
+            float width = (map.width + 0.5f) * Mathf.Sqrt(3f);
+            float height = (map.height - 1) * 1.5f + 2f;
+            return Mathf.Max(MinimumFlatSize, 0.54f * Mathf.Max(height, width / Mathf.Max(0.01f, camera.aspect)));
+        }
         private float[] farSurfaceHeights;
         private float[] nearSurfaceHeights;
         private System.Func<Vector2, bool, float> farSurfaceHeightAt;
@@ -250,6 +258,17 @@ namespace Cultivation4X.WorldMap
         {
             Camera camera = Camera.main;
             if (camera == null || map == null || visibleHexes <= 0f) return false;
+            if (UsesFlatTerrain)
+            {
+                float size = visibleHexes * TerrainMeshGenerator.ProjectedHexWidth(Vector3.right) /
+                    (2f * Mathf.Max(0.01f, camera.aspect));
+                currentZoom = zoomLevel = Mathf.InverseLerp(MinimumFlatSize, MaximumFlatSize(camera), size);
+                targetPivot = pivot;
+                ClampPivotToMap();
+                cameraPivot = targetPivot;
+                ApplyFlatCamera(camera);
+                return true;
+            }
             cameraPivot = pivot;
             ClampPivotToMap();
             camera.fieldOfView = FieldOfViewForVisibleHexes(visibleHexes);
@@ -323,7 +342,7 @@ namespace Cultivation4X.WorldMap
         /// <summary>当前表现层在格子中心的高度；连续地表关闭时回退到战略扁平高度。</summary>
         public static float PresentationSurfaceHeight(WorldMap worldMap, WorldCell cell)
         {
-            if (cell == null) return 0f;
+            if (cell == null || worldMap?.generationSettings?.UsesFlatTerrain == true) return 0f;
             if (ActiveContinuousSurface && ReferenceEquals(worldMap, activeSurfaceMap) &&
                 activeSurfaceHeights != null &&
                 cell.index >= 0 && cell.index < activeSurfaceHeights.Length &&
@@ -417,9 +436,13 @@ namespace Cultivation4X.WorldMap
                 ownedMaterials.Add(material);
             }
 
-            Color32 NearColor(WorldCell cell) => climateDebugView == WorldMapClimateDebugView.Normal
-                ? TerrainPresentationModels.ColorForCell(cell)
-                : TerrainPresentationModels.ColorForClimateDebug(cell, climateDebugView);
+            Color32 NearColor(WorldCell cell)
+            {
+                if (climateDebugView != WorldMapClimateDebugView.Normal)
+                    return TerrainPresentationModels.ColorForClimateDebug(cell, climateDebugView);
+                return UsesFlatTerrain ? TerrainPresentationModels.SingleMountainColor(cell) :
+                    TerrainPresentationModels.ColorForCell(cell);
+            }
             nearAppearance = new TerrainMeshAppearance
             {
                 heightScale = Mathf.Max(0.1f, nearHeightScale * terrainReliefScale),
@@ -429,12 +452,12 @@ namespace Cultivation4X.WorldMap
             // Far and near meshes are two tessellation levels of the same terrain, not two
             // different reliefs. Keeping the height scale identical removes zoom-tier popping.
             effectiveFarAppearance.heightScale = nearAppearance.heightScale;
-            Color32 FarColor(WorldCell cell) => climateDebugView == WorldMapClimateDebugView.Normal
+            Color32 FarColor(WorldCell cell) => UsesFlatTerrain ? NearColor(cell) : climateDebugView == WorldMapClimateDebugView.Normal
                 ? TerrainPresentationModels.FarColorForCell(cell)
                 : TerrainPresentationModels.ColorForClimateDebug(cell, climateDebugView);
             List<Mesh> farMeshes;
             List<Mesh> nearMeshes;
-            if (useContinuousTerrainSurface)
+            if (useContinuousTerrainSurface && !UsesFlatTerrain)
             {
                 bool blendLandMaterials = blendContinuousTerrainMaterials &&
                                           climateDebugView == WorldMapClimateDebugView.Normal;
@@ -462,7 +485,7 @@ namespace Cultivation4X.WorldMap
                 farSurfaceHeightAt = null;
                 nearSurfaceHeightAt = null;
             }
-            ActiveContinuousSurface = useContinuousTerrainSurface;
+            ActiveContinuousSurface = useContinuousTerrainSurface && !UsesFlatTerrain;
             activeSurfaceMap = map;
             CreateChunkObjects(farMeshes, farChunkObjects, materials);
             CreateChunkObjects(nearMeshes, nearChunkObjects, materials);
@@ -574,6 +597,29 @@ namespace Cultivation4X.WorldMap
             cellIndex = -1;
             if (camera == null || map?.cells == null) return false;
             Ray ray = camera.ScreenPointToRay(screenPosition);
+            if (UsesFlatTerrain)
+            {
+                Plane ground = new Plane(transform.up, transform.position);
+                if (!isActiveAndEnabled || !ground.Raycast(ray, out float distance)) return false;
+                Vector3 hit = transform.InverseTransformPoint(ray.GetPoint(distance));
+                if (!TerrainMeshGenerator.TryGetCellIndex(map, hit, out cellIndex)) return false;
+                HexCoord coord = map.cells[cellIndex].coord;
+                if (coord.col > 0 && coord.col < map.width - 1 && coord.row > 0 && coord.row < map.height - 1)
+                    return true;
+                // Outside the map the nearest hex center still has a circular picking radius.
+                // Clip that radius to the same six sides that the player sees.
+                Vector2[] corners = HexGeometry.GetCorners(coord);
+                Vector2 point = new Vector2(hit.x, hit.z);
+                for (int i = 0; i < corners.Length; i++)
+                {
+                    Vector2 edge = corners[(i + 1) % corners.Length] - corners[i];
+                    Vector2 delta = point - corners[i];
+                    if (edge.x * delta.y - edge.y * delta.x >= -0.0001f) continue;
+                    cellIndex = -1;
+                    return false;
+                }
+                return true;
+            }
             if (activeCurveStrength > 0.000001f &&
                 TryIntersectCurvedSurface(ray, out Vector3 curvedPoint))
                 return TryGetCellIndexAtWorldPosition(curvedPoint, out cellIndex);
@@ -688,6 +734,16 @@ namespace Cultivation4X.WorldMap
         {
             Camera camera = Camera.main;
             if (camera == null || map == null) return;
+            if (UsesFlatTerrain)
+            {
+                Vector2 lastCenter = HexGeometry.GetCenter(new HexCoord(map.width - 1, map.height - 1));
+                targetPivot = cameraPivot = new Vector3(lastCenter.x * 0.5f, 0f, lastCenter.y * 0.5f);
+                zoomLevel = currentZoom = 1f;
+                focusVelocity = Vector3.zero;
+                Shader.SetGlobalFloat("_TerrainDistanceFadeStrength", 0f);
+                ApplyFlatCamera(camera);
+                return;
+            }
             camera.orthographic = false;
             camera.fieldOfView = Mathf.Clamp(cameraFieldOfViewDegrees, 20f, 70f);
             float width = (map.width + 0.5f) * Mathf.Sqrt(3f);
@@ -740,6 +796,17 @@ namespace Cultivation4X.WorldMap
         {
             Camera camera = Camera.main;
             if (camera == null || map == null) return;
+            if (UsesFlatTerrain)
+            {
+                HandleZoom(camera);
+                HandlePan(camera);
+                UpdateFlatDrag(camera);
+                cameraPivot = targetPivot;
+                currentZoom = zoomLevel;
+                ApplyFlatCamera(camera);
+                RefreshDetailLevel();
+                return;
+            }
             if (sectPlacementCameraMode)
             {
                 UpdateSectPlacementCamera(camera);
@@ -753,6 +820,42 @@ namespace Cultivation4X.WorldMap
                 panSmoothTime, Mathf.Infinity, Time.deltaTime);
             ApplyCameraTransform(camera);
             RefreshDetailLevel();
+        }
+
+        private Vector2 flatDragStart;
+        private Vector3 flatDragPivot;
+        private bool draggingFlatMap;
+
+        private void UpdateFlatDrag(Camera camera)
+        {
+            if (pointerInputBlocked || !Input.GetMouseButton(1))
+            {
+                draggingFlatMap = false;
+                return;
+            }
+            if (Input.GetMouseButtonDown(1))
+            {
+                flatDragStart = Input.mousePosition;
+                flatDragPivot = targetPivot;
+                draggingFlatMap = true;
+            }
+            if (!draggingFlatMap) return;
+            Vector2 delta = flatDragStart - (Vector2)Input.mousePosition;
+            float unitsPerPixel = 2f * camera.orthographicSize / Mathf.Max(1, camera.pixelHeight);
+            targetPivot = flatDragPivot + new Vector3(delta.x, 0f, delta.y) * unitsPerPixel;
+            ClampPivotToMap();
+        }
+
+        private void ApplyFlatCamera(Camera camera)
+        {
+            camera.orthographic = true;
+            camera.orthographicSize = Mathf.Lerp(MinimumFlatSize, MaximumFlatSize(camera), currentZoom);
+            cameraDistance = Mathf.Max(10f, camera.orthographicSize * 2f);
+            camera.transform.SetPositionAndRotation(cameraPivot + Vector3.up * cameraDistance,
+                Quaternion.Euler(90f, 0f, 0f));
+            ActiveVisibleHexesAcross = 2f * camera.orthographicSize * camera.aspect /
+                TerrainMeshGenerator.ProjectedHexWidth(Vector3.right);
+            SetCurveState(cameraPivot, 0f);
         }
 
         private void UpdateSectPlacementCamera(Camera camera)
@@ -845,7 +948,7 @@ namespace Cultivation4X.WorldMap
                     material.SetFloat("_UseTerrainBlend",
                         tier == WorldMap3DZoomTier.Far ? 0f :
                         material.HasProperty("_UseTerrainBlend") &&
-                        useContinuousTerrainSurface && blendContinuousTerrainMaterials &&
+                        ActiveContinuousSurface && blendContinuousTerrainMaterials &&
                         landform == LandformType.Plain ? 1f : 0f);
                 if (material.HasProperty("_TextureStrength"))
                     material.SetFloat("_TextureStrength", textured
@@ -885,7 +988,7 @@ namespace Cultivation4X.WorldMap
             if (Input.GetKey(KeyCode.D)) keyboardInput.x += 1f;
             if (keyboardInput.sqrMagnitude < 0.01f) return;
 
-            Vector3 forward = camera.transform.forward;
+            Vector3 forward = UsesFlatTerrain ? Vector3.forward : camera.transform.forward;
             forward.y = 0f;
             forward.Normalize();
             Vector3 right = camera.transform.right;
@@ -948,6 +1051,11 @@ namespace Cultivation4X.WorldMap
 
         private void ApplyCameraTransform(Camera camera)
         {
+            if (UsesFlatTerrain)
+            {
+                ApplyFlatCamera(camera);
+                return;
+            }
             // Civ VI 风格：FOV 固定，高度与俯仰由归一化 zoom 的曲线驱动。
             camera.fieldOfView = Mathf.Clamp(cameraFieldOfViewDegrees, 20f, 70f);
             float visibleHexes = VisibleHexesForCurrentCamera(camera);

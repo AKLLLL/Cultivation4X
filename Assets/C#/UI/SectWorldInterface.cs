@@ -22,6 +22,99 @@ public sealed class SectWorldInterface : MonoBehaviour
     private readonly List<Button> sectManagerTabButtons = new List<Button>();
     private int sectManagerTabIndex;
     private string pendingDepartmentDeletionId;
+    private bool overviewDirty;
+    private bool layoutWasVisible;
+    private bool progressSubscribed;
+    private PlayerManager subscribedPlayer;
+    private WarehouseManager subscribedWarehouse;
+    private TimeManager subscribedTime;
+
+    private void OnEnable()
+    {
+        BindNotifications();
+        MarkOverviewDirty();
+    }
+
+    private void Start() => BindNotifications();
+
+    private void OnDisable()
+    {
+        UnbindNotifications();
+        layoutWasVisible = false;
+    }
+
+    private void BindNotifications()
+    {
+        if (!isActiveAndEnabled) return;
+        if (!ReferenceEquals(subscribedPlayer, PlayerManager.Instance))
+        {
+            if (!ReferenceEquals(subscribedPlayer, null)) subscribedPlayer.OnFoundingChanged -= MarkOverviewDirty;
+            subscribedPlayer = PlayerManager.Instance;
+            if (subscribedPlayer != null) subscribedPlayer.OnFoundingChanged += MarkOverviewDirty;
+            MarkOverviewDirty();
+        }
+        if (!ReferenceEquals(subscribedWarehouse, WarehouseManager.Instance))
+        {
+            if (!ReferenceEquals(subscribedWarehouse, null)) subscribedWarehouse.OnInventoryChanged -= MarkOverviewDirty;
+            subscribedWarehouse = WarehouseManager.Instance;
+            if (subscribedWarehouse != null) subscribedWarehouse.OnInventoryChanged += MarkOverviewDirty;
+            MarkOverviewDirty();
+        }
+        if (!ReferenceEquals(subscribedTime, TimeManager.Instance))
+        {
+            if (!ReferenceEquals(subscribedTime, null)) subscribedTime.OnDayPassed -= OnDayPassed;
+            subscribedTime = TimeManager.Instance;
+            if (subscribedTime != null) subscribedTime.OnDayPassed += OnDayPassed;
+            MarkOverviewDirty();
+        }
+        if (!progressSubscribed)
+        {
+            WorldMapSession.ProgressChanged += MarkOverviewDirty;
+            progressSubscribed = true;
+        }
+    }
+
+    private void UnbindNotifications()
+    {
+        if (!ReferenceEquals(subscribedPlayer, null)) subscribedPlayer.OnFoundingChanged -= MarkOverviewDirty;
+        if (!ReferenceEquals(subscribedWarehouse, null)) subscribedWarehouse.OnInventoryChanged -= MarkOverviewDirty;
+        if (!ReferenceEquals(subscribedTime, null)) subscribedTime.OnDayPassed -= OnDayPassed;
+        subscribedPlayer = null;
+        subscribedWarehouse = null;
+        subscribedTime = null;
+        if (progressSubscribed) WorldMapSession.ProgressChanged -= MarkOverviewDirty;
+        progressSubscribed = false;
+    }
+
+    private void MarkOverviewDirty() => overviewDirty = true;
+    private void OnDayPassed(int _) => MarkOverviewDirty();
+
+    private void LateUpdate()
+    {
+        if (!isActiveAndEnabled) return;
+        BindNotifications();
+        bool visible = layoutPanel != null && layoutPanel.gameObject.activeInHierarchy;
+        if (visible && !layoutWasVisible) MarkOverviewDirty();
+        layoutWasVisible = visible;
+        if (!visible || !overviewDirty || sectManagerContent == null ||
+            (sectManagerTabIndex != 0 && sectManagerTabIndex != 2) ||
+            TimeManager.Instance?.IsAdvancingDay == true) return;
+        ScrollRect previous = sectManagerContent.GetComponentInChildren<ScrollRect>();
+        float offset = previous == null ? 0f :
+            Mathf.Max(0f, previous.content.rect.height - previous.viewport.rect.height) *
+            (1f - Mathf.Clamp01(previous.verticalNormalizedPosition));
+        ShowSectManagerTab(sectManagerTabIndex);
+        Canvas.ForceUpdateCanvases();
+        LayoutRebuilder.ForceRebuildLayoutImmediate(sectManagerContent);
+        ScrollRect current = sectManagerContent.GetComponentInChildren<ScrollRect>();
+        if (current != null)
+        {
+            LayoutRebuilder.ForceRebuildLayoutImmediate(current.content);
+            float excess = Mathf.Max(0f, current.content.rect.height - current.viewport.rect.height);
+            current.StopMovement();
+            current.verticalNormalizedPosition = excess > 0f ? 1f - Mathf.Clamp01(offset / excess) : 1f;
+        }
+    }
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
     private static void Bootstrap()
@@ -49,6 +142,7 @@ public sealed class SectWorldInterface : MonoBehaviour
 
     private void OnDestroy()
     {
+        UnbindNotifications();
         if (Instance == this) Instance = null;
     }
 
@@ -68,6 +162,7 @@ public sealed class SectWorldInterface : MonoBehaviour
     {
         PlayerData sect = PlayerManager.Instance?.playerData;
         if (!FoundingRules.HasReachedCave(sect?.founding)) return;
+        BindNotifications();
         Clear(layoutPanel);
         sectManagerTabButtons.Clear();
         sectManagerContent = null;
@@ -87,6 +182,7 @@ public sealed class SectWorldInterface : MonoBehaviour
         ShowSectManagerTab(0);
         AddCloseButton(layoutPanel);
         OpenManaged(layoutPanel);
+        layoutWasVisible = layoutPanel.gameObject.activeInHierarchy;
     }
 
     private void SelectSectManagerTab(int index)
@@ -103,7 +199,8 @@ public sealed class SectWorldInterface : MonoBehaviour
     private void ShowSectManagerTab(int index)
     {
         if (sectManagerContent == null) return;
-        if (index == 2 || index == 3) RebuildSectOrganizationBody();
+        if (index == 0 || index == 2) overviewDirty = false;
+        if (index == 0 || index == 2 || index == 3) RebuildSectOrganizationBody();
         else RebuildSectManagerColumns(index != 1);
         switch (index)
         {
@@ -120,6 +217,7 @@ public sealed class SectWorldInterface : MonoBehaviour
     {
         PlayerData sect = PlayerManager.Instance?.playerData;
         if (sect == null) return;
+        ShowFirstDevelopmentGoals(sect);
         WorldMap map = WorldMapSession.Current;
         MapSiteData site = WorldMapProgressRules.GetSectBase(WorldMapSession.Progress);
         if (map?.cells == null || site == null || site.cellIndex < 0 || site.cellIndex >= map.cells.Length)
@@ -158,6 +256,56 @@ public sealed class SectWorldInterface : MonoBehaviour
         });
     }
 
+    private void ShowFirstDevelopmentGoals(PlayerData sect)
+    {
+        FoundingState founding = sect.founding;
+        if (founding == null) return;
+        VillageState village = founding.village;
+        AddSectInfoText(founding.completed ? "在青石村立足 · 已完成" : "在青石村立足 · 当前目标", 18);
+        AddSectInfoRow("补充材料", founding.firstLaborDeliveryDay >= 0
+            ? $"第{founding.firstLaborDeliveryDay}日已收到采集材料" : "安排村民采集，材料入库后完成");
+        AddSectInfoRow("恢复聚灵阵", PlayerManager.Instance.HasFacility(FacilityType.TrainingRoom)
+            ? "已开放 · 修炼条件提高25%" : "投入2材料，安排弟子修复3日");
+        string founderName = NPCManager.Instance?.GetRuntime(founding.firstGrowthAppliedCharacterId)?.Character?.displayName;
+        AddSectInfoRow("培养用于行动", founding.firstGrowthAppliedDay >= 0
+            ? $"第{founding.firstGrowthAppliedDay}日 · {founderName ?? "创始弟子"}已携修炼贡献完成成功行动"
+            : "安排修炼，再让创始弟子完成战力任务或护村取胜");
+        ActiveThreatState threat = founding.externalThreat;
+        string threatText = threat?.status == ExternalThreatStatus.Resolved
+            ? (threat.resolution == null ? "已提前预防" : "已应对")
+            : threat?.responseDay >= 0 ? $"第{threat.responseDay}日已安排应对"
+            : threat?.status == ExternalThreatStatus.Scheduled ? $"预警：第{threat.scheduledDay}日逼近，可先调查"
+            : threat?.status == ExternalThreatStatus.Active ? "兽群逼近，请安排护村或退守"
+            : "合作并收到首轮材料后，留意村庄预警";
+        AddSectInfoRow("村庄威胁", threatText);
+        AddSectInfoRow("当前合作", $"关系 {village?.relation ?? 0}/50 · 总劳力 {village?.totalLabor ?? 0}/10");
+        if (founding.completed)
+            AddSectInfoText("首轮供给、修炼改善与成长应用已完成；当前合作情况仍会随经营变化。", 14);
+        AddSectButton("青石村 · 建立合作", 40).onClick.AddListener(() =>
+            OpenDevelopmentLocation(WorldLocationRules.StarterVillageId));
+        AddSectButton("青石村 · 安排劳力采集", 40).onClick.AddListener(() =>
+            FindRuntime<VillageLaborPanel>()?.Open(
+                WorldMapSession.Current?.GetLocation(WorldLocationRules.StarterVillageId)));
+        AddSectButton("宗门 · 洞府修复", 40).onClick.AddListener(() =>
+            FindRuntime<MissionPanel>()?.OpenSectRepairs());
+        AddSectButton("弟子 · 查看能力与成长", 40).onClick.AddListener(() =>
+            UIManager.Instance?.OpenWindow(UIWindowId.DiscipleCenter));
+        AddSectButton("月计划 · 创建均衡安排并绑定弟子", 40).onClick.AddListener(() =>
+            UIManager.Instance?.OpenWindow(UIWindowId.MonthlyPlan));
+        AddSectButton("青石村 · 调查与应对威胁", 40).onClick.AddListener(() =>
+            FindRuntime<ExternalThreatPanel>()?.OpenFromSectLayout());
+    }
+
+    private void OpenDevelopmentLocation(string locationId)
+    {
+        WorldLocation location = WorldMapSession.Current?.GetLocation(locationId);
+        if (location == null) return;
+        int cellIndex = System.Array.FindIndex(WorldMapSession.Current.cells,
+            cell => cell != null && cell.locationId == locationId);
+        if (cellIndex >= 0) LocateFunctionalZone(cellIndex);
+        FindRuntime<MissionPanel>()?.OpenLocationMissions(location);
+    }
+
     private void ShowSectDisciples()
     {
         List<NPCRuntime> npcs = NPCManager.Instance == null
@@ -186,7 +334,7 @@ public sealed class SectWorldInterface : MonoBehaviour
         List<SectFunctionalZoneState> zones = progress?.functionalZones?
             .Where(zone => zone != null).OrderBy(zone => zone.cellIndex).ToList()
             ?? new List<SectFunctionalZoneState>();
-        AddSectInfoText("灵植区", 18);
+        AddSectInfoText("功能区", 18);
         AddSectInfoText("从世界地图普通格的“行动”页规划。阶段进度来自弟子真实宗务行动。", 13);
         if (zones.Count == 0)
         {
@@ -199,9 +347,9 @@ public sealed class SectWorldInterface : MonoBehaviour
             SectDepartmentState department = SectOrganizationRules.Get(
                 PlayerManager.Instance?.playerData, zone.assignedDepartmentId);
             Button locate = AddSectButton(
-                $"{SectFunctionalZoneRules.DisplayName(map, zone)}　{SectFunctionalZoneRules.StageName(zone.stage)}\n" +
-                $"{SectFunctionalZoneRules.ProgressText(zone)}　适宜度：{SectFunctionalZoneRules.SuitabilityName(cell)} " +
-                $"×{SectFunctionalZoneRules.SuitabilityMultiplier(cell):0.0}　负责：{department?.name ?? "未绑定"}", 64);
+                $"{SectFunctionalZoneRules.DisplayName(map, zone)}　{SectFunctionalZoneRules.StageName(zone)}\n" +
+                $"{SectFunctionalZoneRules.ProgressText(zone)}　适宜度：{SectFunctionalZoneRules.SuitabilityName(cell, zone.definitionId)} " +
+                $"×{SectFunctionalZoneRules.SuitabilityMultiplier(cell, zone.definitionId):0.0}　负责：{department?.name ?? "未绑定"}", 64);
             int capturedCell = zone.cellIndex;
             locate.onClick.AddListener(() => LocateFunctionalZone(capturedCell));
         }
@@ -250,13 +398,16 @@ public sealed class SectWorldInterface : MonoBehaviour
         AddSectInfoRow("法宝", CountItemsByType(ItemType.Weapon).ToString());
         List<SectFunctionalZoneState> zones = WorldMapSession.Progress?.functionalZones?
             .Where(zone => zone != null).ToList() ?? new List<SectFunctionalZoneState>();
-        AddSectInfoRow("灵植区", zones.Count.ToString());
+        AddSectInfoRow("功能区", zones.Count.ToString());
         AddSectInfoRow("药圃", zones.Count(zone => zone.stage == FunctionalZoneStage.Operational).ToString());
-        AddSectInfoRow("青灵草",
-            (WarehouseManager.Instance?.GetItemCount(SectFunctionalZoneRules.HerbItemId) ?? 0).ToString());
+        foreach (string itemId in SectFunctionalZoneCatalog.All.Select(definition => definition.outputItemId).Distinct())
+            AddSectInfoRow(ItemDatabase.FindDefinition(itemId)?.itemName ?? itemId,
+                (WarehouseManager.Instance?.GetItemCount(itemId) ?? 0).ToString());
 
         AddSectInfoText("生产", 16);
-        AddSectInfoText("灵植区由宗务行动推进；药圃照料充足后，弟子可执行采收。", 13);
+        AddSectInfoText(WorldMapSession.Current?.generationSettings?.IsSectOpening == true
+            ? "两名劳力开田一天。成田后由弟子试种、照料和采收，凝露草须由药童移栽。"
+            : "功能区由宗务行动推进；药圃照料充足后，弟子按所选作物采收。", 13);
         AddSectInfoText(PlayerManager.Instance?.HasFacility(FacilityType.AlchemyRoom) == true
             ? "炼丹房：已开放" : "炼丹房：未开放", 13);
         Button warehouse = AddSectButton( "打开仓库", 46);
@@ -279,9 +430,9 @@ public sealed class SectWorldInterface : MonoBehaviour
         steward.onClick.AddListener(OpenStewardHall);
         Button threat = AddSectButton( "外部威胁", 46);
         threat.onClick.AddListener(() => FindRuntime<ExternalThreatPanel>()?.OpenFromSectLayout());
-        if (founding != null && founding.stage == FoundingStage.Cave)
+        if (FoundingRules.HasReachedCave(founding))
         {
-            Button foundingButton = AddSectButton( "洞府整备／立宗进度", 46);
+            Button foundingButton = AddSectButton( "洞府整备／发展进度", 46);
             foundingButton.onClick.AddListener(() => FindRuntime<FoundingPanel>()?.OpenFromSectLayout());
         }
     }
@@ -300,6 +451,8 @@ public sealed class SectWorldInterface : MonoBehaviour
         layout.spacing = 12;
         layout.childForceExpandWidth = true;
         layout.childControlWidth = true;
+        layout.childControlHeight = true;
+        layout.childForceExpandHeight = true;
         LayoutElement element = obj.GetComponent<LayoutElement>();
         element.flexibleHeight = 1f;
         return rect;
@@ -776,6 +929,9 @@ public sealed class SectWorldInterface : MonoBehaviour
     private static RectTransform CreatePanel(Transform canvas, string name, Vector2 min, Vector2 max)
     {
         RectTransform panel = RuntimeUIFactory.Panel(canvas, name, min, max);
+        VerticalLayoutGroup layout = panel.GetComponent<VerticalLayoutGroup>();
+        layout.childControlWidth = true;
+        layout.childControlHeight = true;
         panel.gameObject.SetActive(false);
         return panel;
     }
@@ -808,6 +964,11 @@ public sealed class SectWorldInterface : MonoBehaviour
     private static void Clear(RectTransform panel)
     {
         for (int i = panel.childCount - 1; i >= 0; i--)
-            Destroy(panel.GetChild(i).gameObject);
+        {
+            GameObject child = panel.GetChild(i).gameObject;
+            child.SetActive(false);
+            if (Application.isPlaying) Destroy(child);
+            else DestroyImmediate(child);
+        }
     }
 }

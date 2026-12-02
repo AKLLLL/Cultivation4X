@@ -1,17 +1,17 @@
 {
     "id":"production_001",
 
-    "name":"炼制疗伤丹",
+    "name":"炼制草木疗伤丹",
 
     "description":
-    "使用灵草炼制基础疗伤丹药。",
+    "以青灵草配合灵石炼制草木疗伤丹。",
 
     "missionType":"Production",
     "missionRank":1,
     "requiresFacility":true,
     "requiredFacility":"AlchemyRoom",
 
-    "itemCosts":[{"itemId":"LingShi_001","count":20},{"itemId":"material_001","count":3}],
+    "itemCosts":[{"itemId":"herb_qingling","count":2},{"itemId":"LingShi_001","count":20}],
     "isFacilityAction":true,
 
     "needDays":2,
@@ -20,7 +20,7 @@
     "itemRewards":
     [
         {
-            "itemId":"pill_001",
+            "itemId":"healing_pill_001",
             "count":1
         }
     ],

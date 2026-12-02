@@ -105,6 +105,18 @@ namespace Cultivation4X.WorldMap
             }
         }
 
+        internal static Color SingleMountainColor(WorldCell cell)
+        {
+            Color color = ColorForCell(cell);
+            if (cell == null || IsWater(cell.landform)) return color;
+            Color temperature = cell.temperature < 0.5f ?
+                new Color(0.65f, 0.75f, 0.86f) : new Color(0.84f, 0.70f, 0.48f);
+            color = Color.Lerp(color, temperature, Mathf.Abs(cell.temperature - 0.5f) * 0.34f);
+            Color moisture = cell.moisture < 0.5f ?
+                new Color(0.77f, 0.63f, 0.44f) : new Color(0.27f, 0.51f, 0.43f);
+            return Color.Lerp(color, moisture, Mathf.Abs(cell.moisture - 0.5f) * 0.36f);
+        }
+
         private static WorldMap climateDebugMap;
 
         internal static void SetClimateDebugMap(WorldMap map) => climateDebugMap = map;
@@ -335,6 +347,9 @@ namespace Cultivation4X.WorldMap
         public static float VisibleHexesAcross(Camera camera)
         {
             if (camera == null) return 0f;
+            if (camera.orthographic)
+                return 2f * camera.orthographicSize * camera.aspect /
+                    TerrainMeshGenerator.ProjectedHexWidth(camera.transform.right);
             float sinPitch = Mathf.Clamp01(Mathf.Abs(camera.transform.forward.y));
             if (sinPitch < 0.05f) return 0f;
             float distance = camera.transform.position.y / sinPitch;

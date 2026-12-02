@@ -1,0 +1,38 @@
+[
+  {
+    "id": "village_bold",
+    "displayName": "锐进",
+    "description": "地图交战时攻击增加二点。",
+    "isExperience": true
+  },
+  {
+    "id": "village_steady",
+    "displayName": "镇定",
+    "description": "地图交战时防御增加二点。",
+    "isExperience": true
+  },
+  {
+    "id": "village_striker",
+    "displayName": "重击",
+    "description": "地图交战时攻击增加二点。",
+    "isExperience": true
+  },
+  {
+    "id": "village_sentinel",
+    "displayName": "坚守",
+    "description": "地图交战时防御增加二点。",
+    "isExperience": true
+  },
+  {
+    "id": "village_hunter",
+    "displayName": "猎手",
+    "description": "地图交战时攻击增加二点。",
+    "isExperience": true
+  },
+  {
+    "id": "village_bulwark",
+    "displayName": "磐石",
+    "description": "地图交战时防御增加二点。",
+    "isExperience": true
+  }
+]

@@ -5,7 +5,8 @@
     {"id":"mountain_child","name":"山野长大","description":"熟悉山林道路，对陌生环境少有畏惧。"},
     {"id":"village_reader","name":"识文断字","description":"曾跟随村中先生读过几年书。"},
     {"id":"steady_hands","name":"手脚稳健","description":"做事细致，很少因急躁出错。"},
-    {"id":"keen_spirit","name":"灵觉敏锐","description":"偶尔能察觉常人忽略的灵气变化。"}
+    {"id":"keen_spirit","name":"灵觉敏锐","description":"偶尔能察觉常人忽略的灵气变化。"},
+    {"id":"herb_apprentice","name":"药童出身","description":"可将凝露草留种入圃。"}
   ],
   "techniqueOptions":[
     {"techniqueId":"qingmu","unlockFacility":"AlchemyRoom","milestoneEventId":"founding_qingmu_milestone","buildMissionId":"founding_build_alchemy","actionMissionId":"founding_route_alchemy"},

@@ -33,9 +33,11 @@ namespace Cultivation4X.WorldMap
         public bool RenderInfluenceOverlay => renderInfluenceOverlay;
 
         private WorldMap currentMap;
+        private WorldMapProgressState currentProgress;
         private HashSet<int> knownCells = new HashSet<int>();
         private WorldMapClimateDebugView debugView = WorldMapClimateDebugView.Normal;
         private bool sectPlacementMode;
+        private bool UsesFlatTerrain => currentMap?.generationSettings?.UsesFlatTerrain == true;
 
         public WorldMap CurrentMap => currentMap;
         internal WorldMapClimateDebugView DebugView => debugView;
@@ -52,12 +54,13 @@ namespace Cultivation4X.WorldMap
             sectPlacementMode = active;
             if (active)
             {
+                RefreshVillageRoute(null);
                 SetGameObjectActive(knowledgeMaskRenderer, false);
                 SetGameObjectActive(influenceOverlayRenderer, false);
                 SetGameObjectActive(veinOverlayRenderer, false);
                 SetGameObjectActive(iconRenderer, false);
                 SetGameObjectActive(regionNameRenderer, false);
-                if (decorationRenderer != null && currentMap != null)
+                if (!UsesFlatTerrain && decorationRenderer != null && currentMap != null)
                     decorationRenderer.RenderForestTreeClusters(currentMap);
             }
             else if (currentMap != null)
@@ -77,6 +80,7 @@ namespace Cultivation4X.WorldMap
             int focusCellIndex, bool revealAll)
         {
             currentMap = map;
+            currentProgress = progress;
             if (map?.cells == null) return;
 
             knownCells = WorldMapInfluenceRules.CollectKnownCellIndices(map, progress, revealAll);
@@ -88,15 +92,16 @@ namespace Cultivation4X.WorldMap
             if (gridRenderer != null) gridRenderer.Render(map);
             if (decorationRenderer != null)
             {
-                if (fullDecoration) decorationRenderer.Render(map, focusCellIndex);
+                if (UsesFlatTerrain) decorationRenderer.Clear();
+                else if (fullDecoration) decorationRenderer.Render(map, focusCellIndex);
                 else decorationRenderer.RenderForestTreeClusters(map);
             }
-            if (!sectPlacementMode && regionNameRenderer != null) regionNameRenderer.Render(map);
+            if (!UsesFlatTerrain && !sectPlacementMode && regionNameRenderer != null) regionNameRenderer.Render(map);
             else if (regionNameRenderer != null) regionNameRenderer.Clear();
-            if (renderRegionOverlay && regionOverlayRenderer != null)
+            if (!UsesFlatTerrain && renderRegionOverlay && regionOverlayRenderer != null)
                 regionOverlayRenderer.Render(map);
             else if (regionOverlayRenderer != null) regionOverlayRenderer.Clear();
-            if (!sectPlacementMode && veinOverlayRenderer != null)
+            if (!UsesFlatTerrain && !sectPlacementMode && veinOverlayRenderer != null)
             {
                 veinOverlayRenderer.Render(map);
                 veinOverlayRenderer.SetVisible(debugView == WorldMapClimateDebugView.SpiritVeinPaths);
@@ -112,6 +117,7 @@ namespace Cultivation4X.WorldMap
         public void RefreshDynamicLayers(WorldMap map, WorldMapProgressState progress, bool revealAll)
         {
             if (map?.cells == null) return;
+            currentProgress = progress;
             if (!ReferenceEquals(map, currentMap))
             {
                 currentMap = map;
@@ -119,7 +125,7 @@ namespace Cultivation4X.WorldMap
 
             HashSet<int> nextKnown = WorldMapInfluenceRules.CollectKnownCellIndices(map, progress, revealAll);
             knownCells = nextKnown;
-            if (!sectPlacementMode && renderKnowledgeMask && knowledgeMaskRenderer != null)
+            if (!UsesFlatTerrain && !sectPlacementMode && renderKnowledgeMask && knowledgeMaskRenderer != null)
                 knowledgeMaskRenderer.Render(map, nextKnown);
             else if (knowledgeMaskRenderer != null) knowledgeMaskRenderer.Clear();
             if (!sectPlacementMode && renderInfluenceOverlay && influenceOverlayRenderer != null)
@@ -129,13 +135,26 @@ namespace Cultivation4X.WorldMap
             else if (iconRenderer != null) iconRenderer.Clear();
         }
 
+        internal void RefreshVillageMarkers(FoundingState founding, IEnumerable<CharacterState> actors,
+            IEnumerable<int> raiderCells, System.Func<string, bool> isDown)
+        {
+            if (currentMap?.generationSettings?.singleMountain == true && !sectPlacementMode && iconRenderer != null)
+                iconRenderer.RefreshVillageMarkers(currentMap, founding, actors, raiderCells, isDown);
+        }
+
         public void RefreshSelection(int selectedCellIndex, bool siteSelectionMode)
         {
             if (currentMap == null) return;
             if (selectionOverlayRenderer != null)
-                selectionOverlayRenderer.Render(currentMap, selectedCellIndex, siteSelectionMode);
+                selectionOverlayRenderer.Render(currentMap, selectedCellIndex, siteSelectionMode, currentProgress);
             if (iconRenderer != null) iconRenderer.SetSelectedCell(
                 siteSelectionMode ? -1 : selectedCellIndex);
+        }
+
+        internal void RefreshVillageRoute(IReadOnlyList<int> route)
+        {
+            if (selectionOverlayRenderer != null)
+                selectionOverlayRenderer.RenderVillageRoute(currentMap, sectPlacementMode ? null : route);
         }
 
         /// <summary>
@@ -183,6 +202,7 @@ namespace Cultivation4X.WorldMap
             if (gridRenderer != null) gridRenderer.Clear();
             if (terrainRenderer != null) terrainRenderer.Clear();
             currentMap = null;
+            currentProgress = null;
             knownCells.Clear();
         }
 

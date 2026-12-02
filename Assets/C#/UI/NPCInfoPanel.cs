@@ -148,7 +148,8 @@ public class NPCInfoPanel : MonoBehaviour
         AddSection("弟子概况");
         AddRow("年龄", currentNPC.Character.age.ToString());
         AddRow("灵根", FoundingRules.SpiritRootName(currentNPC.SpiritRootQuality));
-        AddRow("战力", currentNPC.CombatPower.ToString());
+        AddRow("总战力", currentNPC.CombatPower.ToString());
+        AddRow("其中修炼贡献", CharacterCapabilityRules.CalculateCultivationCombatPower(currentNPC).ToString());
     }
 
     private void ShowAbilitiesPage()

@@ -25,6 +25,11 @@ namespace Cultivation4X.WorldMap
         private Mesh ringMesh;
         private Material plateauMaterial;
         private Material ringMaterial;
+        private Material routeMaterial;
+        private GameObject routeObject;
+        private Mesh routeMesh;
+        private WorldMap routeMap;
+        private readonly List<int> routeCells = new List<int>();
         private WorldMap lastMap;
         private WorldMap ringMap;
         private bool lastSiteSelectionMode;
@@ -38,6 +43,12 @@ namespace Cultivation4X.WorldMap
         public int SelectedCellIndex => lastSelectedCellIndex;
 
         public void Render(WorldMap map, int selectedCellIndex, bool siteSelectionMode)
+        {
+            Render(map, selectedCellIndex, siteSelectionMode, null);
+        }
+
+        internal void Render(WorldMap map, int selectedCellIndex, bool siteSelectionMode,
+            WorldMapProgressState progress)
         {
             if (map == null || map.cells == null || map.cells.Length == 0)
             {
@@ -53,7 +64,7 @@ namespace Cultivation4X.WorldMap
                                 builtPlateauContinuousSurface != continuousSurface;
             if (plateauDirty)
             {
-                RebuildPlateauOverlay(map, siteSelectionMode);
+                RebuildPlateauOverlay(map, siteSelectionMode, progress);
                 builtPlateauDetailLevel = detailLevel;
                 builtPlateauContinuousSurface = continuousSurface;
             }
@@ -68,7 +79,7 @@ namespace Cultivation4X.WorldMap
             ApplyVisibility();
         }
 
-        private void RebuildPlateauOverlay(WorldMap map, bool siteSelectionMode)
+        private void RebuildPlateauOverlay(WorldMap map, bool siteSelectionMode, WorldMapProgressState progress)
         {
             DestroyPlateau();
             PlateauCount = 0;
@@ -79,7 +90,13 @@ namespace Cultivation4X.WorldMap
             var triangles = new List<int>();
             foreach (WorldCell cell in map.cells)
             {
-                if (!IsSelectablePlateau(cell)) continue;
+                bool selectable = map.generationSettings?.singleMountain == true
+                    ? cell != null && progress?.mapSites != null && MountainOrders.CanFound(map, progress, cell.index)
+                    : map.generationSettings?.IsSectOpening == true
+                        ? cell != null && WorldLocationRules.CanFoundFlatSect(map, progress, cell.index)
+                        : IsSelectablePlateau(cell);
+                if (!selectable)
+                    continue;
                 MapOverlayMeshBuilder.AppendHexOverlay(map, cell, hexRadiusScale,
                     plateauFillColor, plateauOutlineColor, plateauOutlineWidth,
                     vertices, colors, triangles);
@@ -124,6 +141,59 @@ namespace Cultivation4X.WorldMap
             ApplyVisibility();
         }
 
+        internal void RenderVillageRoute(WorldMap map, IReadOnlyList<int> route)
+        {
+            if (route == null || route.Count < 2 || map?.generationSettings?.singleMountain != true)
+            {
+                ClearRoute();
+                return;
+            }
+            if (routeMap == map && route.Count == routeCells.Count)
+            {
+                int i = 0;
+                while (i < route.Count && route[i] == routeCells[i]) i++;
+                if (i == route.Count) return;
+            }
+            ClearRoute();
+            var vertices = new List<Vector3>();
+            var colors = new List<Color32>();
+            var triangles = new List<int>();
+            Color32 ink = new Color32(245, 203, 92, 245);
+            for (int i = 0; i < route.Count; i++)
+            {
+                int index = route[i];
+                if (!WorldMapProgressRules.IsValidCell(map, index)) return;
+                if (i == 0) continue;
+                WorldCell from = map.cells[route[i - 1]], to = map.cells[index];
+                if (HexCoord.Distance(from.coord, to.coord) != 1) return;
+                Vector2 a = HexGeometry.GetCenter(from), b = HexGeometry.GetCenter(to);
+                float height = MapPresentationLayer.GetHeight(map, to) + 0.03f;
+                WorldMapHexOverlayGeometry.AppendSegment(vertices, colors, triangles,
+                    new Vector3(a.x, height, a.y), new Vector3(b.x, height, b.y), 0.075f, ink);
+                WorldMapHexOverlayGeometry.AppendHexCap(vertices, colors, triangles, b,
+                    i == route.Count - 1 ? 0.20f : 0.09f, height, ink);
+            }
+            routeMesh = WorldMapHexOverlayGeometry.CreateMesh("VillageRoute", vertices, colors, triangles);
+            if (routeMaterial == null)
+            {
+                routeMaterial = WorldMapHexOverlayGeometry.CreateVertexColorMaterial("VillageRoute", true);
+                routeMaterial.renderQueue = 3070;
+            }
+            routeObject = WorldMapHexOverlayGeometry.CreateObject("VillageRoute", transform, routeMesh, routeMaterial);
+            routeCells.AddRange(route);
+            routeMap = map;
+        }
+
+        private void ClearRoute()
+        {
+            if (routeObject != null) DestroyOwned(routeObject);
+            if (routeMesh != null) DestroyOwned(routeMesh);
+            routeObject = null;
+            routeMesh = null;
+            routeMap = null;
+            routeCells.Clear();
+        }
+
         public void SetRingVisible(bool active)
         {
             ringVisible = active;
@@ -141,6 +211,7 @@ namespace Cultivation4X.WorldMap
             DestroyPlateau();
             DestroyRing();
             lastMap = null;
+            ClearRoute();
             ringMap = null;
             lastSiteSelectionMode = false;
             lastSelectedCellIndex = -1;
@@ -173,6 +244,7 @@ namespace Cultivation4X.WorldMap
             Clear();
             if (plateauMaterial != null) DestroyOwned(plateauMaterial);
             if (ringMaterial != null) DestroyOwned(ringMaterial);
+            if (routeMaterial != null) DestroyOwned(routeMaterial);
             plateauMaterial = null;
             ringMaterial = null;
         }

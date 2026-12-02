@@ -1,0 +1,14 @@
+{
+  "itemId": "gu_edge",
+  "itemName": "锋刃蛊",
+  "description": "认主后为修炼者增加三点攻击。",
+  "itemType": "BeastEgg",
+  "tags": [
+    "village_gu"
+  ],
+  "quality": "Normal",
+  "rank": 1,
+  "price": 0,
+  "stackable": true,
+  "maxStack": 999
+}

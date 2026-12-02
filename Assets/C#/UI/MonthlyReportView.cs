@@ -174,7 +174,7 @@ public sealed class MonthlyReportView : UIWindowView
         {
             text.AppendLine($"\n{stats.displayName}");
             text.AppendLine($"计划 修炼{stats.plannedTrainingDays} / 宗务{stats.plannedSectDutyDays} / 自由{stats.plannedFreeDays} 日");
-            text.AppendLine($"实际 修炼{stats.actualTrainingDays} / 宗务{stats.actualSectDutyDays} / 自由{stats.actualFreeDays} / Mission{stats.missionDays} / 休养{stats.recoveryDays} 日");
+            text.AppendLine($"实际 修炼{stats.actualTrainingDays} / 宗务{stats.actualSectDutyDays} / 自由{stats.actualFreeDays} / 任务{stats.missionDays} / 应战{stats.threatResponseDays} / 休养{stats.recoveryDays} 日");
             text.AppendLine($"纳气 +{stats.naqiGain:0.0}%　控制 +{stats.auraControlGain:0.0}　功法理解 +{stats.techniqueProgressGain:0.0}　疲劳峰值 {stats.maxFatigue:0.0}");
             MonthlyActionCount action = stats.actionCounts.OrderByDescending(item => item.count)
                 .ThenBy(item => item.actionId, StringComparer.Ordinal).FirstOrDefault();

@@ -33,11 +33,18 @@ public sealed class DiscipleCenterView : UIWindowView
     [SerializeField] private TMP_Text nextPlanText;
     [SerializeField] private Button[] tabButtons;
     [SerializeField] private GameObject[] tabPages;
+    [SerializeField] private RectTransform itemUseContent;
+    [SerializeField] private DiscipleItemUseRowView itemUseRowPrefab;
+    [SerializeField] private TMP_Text itemUseEmptyText;
+    [SerializeField] private TMP_Text itemUseFeedbackText;
 
     private readonly List<DiscipleListItemView> items = new List<DiscipleListItemView>();
     private readonly List<DiscipleHistoryItemView> historyItems = new List<DiscipleHistoryItemView>();
+    private readonly List<DiscipleItemUseRowView> itemUseRows = new List<DiscipleItemUseRowView>();
     private DiscipleCenterPresenter presenter;
     private int currentTab;
+    private string dosePickerCharacterId;
+    private int dosePickerDay;
 
     public void Configure(RectTransform newListContent, DiscipleListItemView newListItemPrefab,
         TMP_Text newEmptyText, TMP_Text newNameText, TMP_Text newRealmText, TMP_Text newAgeText,
@@ -81,6 +88,15 @@ public sealed class DiscipleCenterView : UIWindowView
         tabPages = newTabPages;
     }
 
+    public void ConfigureItemUse(RectTransform content, DiscipleItemUseRowView rowPrefab,
+        TMP_Text empty, TMP_Text feedback)
+    {
+        itemUseContent = content;
+        itemUseRowPrefab = rowPrefab;
+        itemUseEmptyText = empty;
+        itemUseFeedbackText = feedback;
+    }
+
     private void Awake()
     {
         presenter = new DiscipleCenterPresenter(this);
@@ -104,8 +120,13 @@ public sealed class DiscipleCenterView : UIWindowView
         presenter.Close();
     }
 
+    private void OnDestroy() => presenter?.Close();
+
     public void Render(DiscipleCenterSnapshot snapshot)
     {
+        Dictionary<ScrollRect, Vector2> scrollPositions = new Dictionary<ScrollRect, Vector2>();
+        foreach (ScrollRect scroll in GetComponentsInChildren<ScrollRect>(true))
+            scrollPositions[scroll] = scroll.normalizedPosition;
         ClearList();
         foreach (DiscipleListItemSnapshot item in snapshot.disciples)
         {
@@ -142,6 +163,55 @@ public sealed class DiscipleCenterView : UIWindowView
         Set(currentActionText, hasSelection ? snapshot.currentAction : "暂无当前行动");
         Set(currentPlanText, hasSelection ? snapshot.currentPlan : "暂无本月计划");
         Set(nextPlanText, hasSelection ? snapshot.nextPlan : "暂无明日安排");
+        RenderUsableItems(snapshot);
+        RestoreScrollPositions(scrollPositions);
+    }
+
+    private void RenderUsableItems(DiscipleCenterSnapshot snapshot)
+    {
+        if (dosePickerCharacterId != snapshot.selectedCharacterId)
+        {
+            dosePickerCharacterId = snapshot.selectedCharacterId;
+            dosePickerDay = 0;
+        }
+        foreach (DiscipleItemUseRowView row in itemUseRows)
+            if (row != null) RemoveRow(row.gameObject);
+        itemUseRows.Clear();
+        bool empty = snapshot.usableItems.Count == 0;
+        if (itemUseEmptyText != null)
+        {
+            itemUseEmptyText.text = snapshot.HasSelection ? "仓库中暂无可使用物品。" : "请选择弟子。";
+            itemUseEmptyText.gameObject.SetActive(empty);
+        }
+        if (itemUseFeedbackText != null)
+        {
+            itemUseFeedbackText.text = snapshot.itemUseFeedback ?? string.Empty;
+            itemUseFeedbackText.gameObject.SetActive(!string.IsNullOrWhiteSpace(snapshot.itemUseFeedback));
+        }
+        if (itemUseContent == null || itemUseRowPrefab == null) return;
+        foreach (DiscipleItemUseSnapshot item in snapshot.usableItems)
+        {
+            DiscipleItemUseRowView row = Instantiate(itemUseRowPrefab, itemUseContent);
+            row.name = "ItemUse_" + item.itemId;
+            if (item.itemId == NingluStock.ItemId)
+                row.BindScheduledDose(item, dosePickerDay, day => dosePickerDay = day,
+                    presenter.ScheduleDose, presenter.CancelDose);
+            else row.Bind(item, () => presenter.UseItem(item.itemId));
+            itemUseRows.Add(row);
+        }
+    }
+
+    private void RestoreScrollPositions(Dictionary<ScrollRect, Vector2> positions)
+    {
+        if (positions.Count == 0) return;
+        Canvas.ForceUpdateCanvases();
+        if (transform is RectTransform root) LayoutRebuilder.ForceRebuildLayoutImmediate(root);
+        foreach (ScrollRect scroll in positions.Keys)
+            if (scroll != null && scroll.content != null && scroll.gameObject.activeInHierarchy)
+                LayoutRebuilder.ForceRebuildLayoutImmediate(scroll.content);
+        Canvas.ForceUpdateCanvases();
+        foreach (KeyValuePair<ScrollRect, Vector2> entry in positions)
+            if (entry.Key != null) entry.Key.normalizedPosition = entry.Value;
     }
 
     private void SelectTab(int index)
@@ -164,14 +234,14 @@ public sealed class DiscipleCenterView : UIWindowView
     private void ClearList()
     {
         foreach (DiscipleListItemView item in items)
-            if (item != null) Destroy(item.gameObject);
+            if (item != null) RemoveRow(item.gameObject);
         items.Clear();
     }
 
     private void RenderHistory(IReadOnlyList<DiscipleHistoryItemSnapshot> snapshots)
     {
         foreach (DiscipleHistoryItemView item in historyItems)
-            if (item != null) Destroy(item.gameObject);
+            if (item != null) RemoveRow(item.gameObject);
         historyItems.Clear();
         bool empty = snapshots == null || snapshots.Count == 0;
         if (historyEmptyText != null) historyEmptyText.gameObject.SetActive(empty);
@@ -182,6 +252,13 @@ public sealed class DiscipleCenterView : UIWindowView
             row.Bind(snapshot);
             historyItems.Add(row);
         }
+    }
+
+    private static void RemoveRow(GameObject row)
+    {
+        row.SetActive(false);
+        if (Application.isPlaying) Destroy(row);
+        else DestroyImmediate(row);
     }
 
     private static void SetProgress(Image fill, TMP_Text value, float progress)

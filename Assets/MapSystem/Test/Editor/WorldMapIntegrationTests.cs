@@ -11,12 +11,48 @@ public class WorldMapIntegrationTests
 {
     private GameObject root;
 
+    [TestCase(48621)]
+    [TestCase(20260806)]
+    [TestCase(654)]
+    public void SingleMountain_HasRoomForFoundingAndDistinctContent(int seed)
+    {
+        MapGenerationSettings settings = MapGenerationSettings.ForSingleMountain(seed);
+        Assert.IsEmpty(MapGenerationSettingsValidator.Validate(settings));
+        WorldMap map = WorldGenerator.Generate(settings);
+        WorldMap repeat = WorldGenerator.Generate(settings);
+        Assert.AreEqual(320, map.cells.Length);
+        Assert.AreEqual(JsonConvert.SerializeObject(map), JsonConvert.SerializeObject(repeat));
+
+        var progress = new WorldMapProgressState();
+        WorldMapContentRules.EnsureCandidates(map, progress);
+        var occupied = new HashSet<int>(progress.mapSites.Select(site => site.cellIndex));
+        Assert.AreEqual(7, progress.mapSites.Select(site => site.siteType).Distinct().Count());
+        Assert.AreEqual(progress.mapSites.Count, occupied.Count);
+        Assert.That(map.cells.Any(cell => MountainOrders.CanFound(map, progress, cell.index)),
+            Is.True, "正式选址规则需要至少一处兼顾建设并可达兽巢的起点");
+        Assert.That(map.cells.Any(cell => cell.isBuildable && !occupied.Contains(cell.index) &&
+            map.GetNeighborIndices(cell.index).Count(i => map.cells[i].isBuildable && !occupied.Contains(i)) >= 3),
+            Is.True, "应有可建村中心及至少三个可用邻格，供早期住房、农田和花圃使用");
+    }
+
     [TearDown]
     public void TearDown()
     {
         WorldMapSession.Clear();
         PlayerManager.Instance = null;
         if (root != null) UnityEngine.Object.DestroyImmediate(root);
+    }
+
+    [TestCase(int.MinValue)]
+    [TestCase(-1)]
+    [TestCase(0)]
+    [TestCase(int.MaxValue)]
+    public void SingleMountain_SignedSeedHasAnOperationalStart(int seed)
+    {
+        WorldMap map = WorldGenerator.Generate(MapGenerationSettings.ForSingleMountain(seed));
+        var progress = new WorldMapProgressState();
+        WorldMapContentRules.EnsureCandidates(map, progress);
+        Assert.IsTrue(map.cells.Any(cell => MountainOrders.CanFound(map, progress, cell.index)));
     }
 
     [Test]

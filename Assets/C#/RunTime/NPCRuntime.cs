@@ -118,7 +118,7 @@ public class NPCRuntime
 
     public bool CanDispatch()
     {
-        return Character.IsAlive && State == NPCState.Idle;
+        return ActionOccupancyRules.Query(this, TimeManager.Instance?.SettlementDay ?? 1).CanDispatch;
     }
 
     public float AddAura(float amount) => DailyCultivationSimulator.AddAura(this, amount);

@@ -16,6 +16,7 @@ public sealed class MonthlyPlanPanel : UIWindowView
     [SerializeField] private GameObject disciplePickerRoot;
     [SerializeField] private RectTransform disciplePickerList;
     [SerializeField] private Button createButton;
+    [SerializeField] private Button balancedPresetButton;
     [SerializeField] private Button copyButton;
     [SerializeField] private Button renameButton;
     [SerializeField] private Button deleteButton;
@@ -34,7 +35,7 @@ public sealed class MonthlyPlanPanel : UIWindowView
         RectTransform calendar, TMP_Text planSummary, RectTransform disciples, TMP_Text bindingSummary,
         GameObject pickerRoot, RectTransform pickerList, Button create, Button copy, Button rename,
         Button delete, Button trainingBrush, Button dutyBrush, Button freeBrush, Button addDisciple,
-        TMP_FontAsset uiFont)
+        TMP_FontAsset uiFont, Button balancedPreset = null)
     {
         templateList = templates;
         emptyTemplateText = emptyTemplates;
@@ -46,6 +47,7 @@ public sealed class MonthlyPlanPanel : UIWindowView
         disciplePickerRoot = pickerRoot;
         disciplePickerList = pickerList;
         createButton = create;
+        balancedPresetButton = balancedPreset;
         copyButton = copy;
         renameButton = rename;
         deleteButton = delete;
@@ -59,6 +61,7 @@ public sealed class MonthlyPlanPanel : UIWindowView
     private void Awake()
     {
         createButton?.onClick.AddListener(CreateTemplate);
+        balancedPresetButton?.onClick.AddListener(CreateBalancedTemplate);
         copyButton?.onClick.AddListener(CopyTemplate);
         renameButton?.onClick.AddListener(RenameTemplate);
         deleteButton?.onClick.AddListener(DeleteTemplate);
@@ -97,6 +100,17 @@ public sealed class MonthlyPlanPanel : UIWindowView
         selectedTemplateId = template?.id ?? selectedTemplateId;
         disciplePickerOpen = false;
         Refresh();
+    }
+
+    private void CreateBalancedTemplate()
+    {
+        MonthlyPlanTemplate template = MonthlyPlanRules.CreateTemplate("均衡安排");
+        if (template == null) return;
+        MonthlyPlanRules.ApplyTemplate(template, 21, 4);
+        selectedTemplateId = template.id;
+        disciplePickerOpen = true;
+        Refresh();
+        SaveManager.Instance?.AutoSave();
     }
 
     private void RenameTemplate()
@@ -176,7 +190,7 @@ public sealed class MonthlyPlanPanel : UIWindowView
 
         if (!hasTemplate)
         {
-            if (planSummaryText != null) planSummaryText.text = "新建计划模板后，可编辑30日循环日程。";
+            if (planSummaryText != null) planSummaryText.text = "可新建空白模板，或创建均衡安排后绑定弟子。";
             if (bindingSummaryText != null) bindingSummaryText.text = "已绑定：0 / 无限制";
             return;
         }

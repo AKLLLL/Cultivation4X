@@ -1,0 +1,23 @@
+{
+  "id": "herb_ninglu_zone",
+  "displayName": "凝露草药圃",
+  "type": "HerbCultivation",
+  "plannedWork": 1,
+  "developingWork": 1,
+  "harvestWork": 2,
+  "plannedEffectId": "open_herb_land",
+  "developingEffectId": "plant_herbs",
+  "careEffectId": "care_herbs",
+  "harvestEffectId": "harvest_herbs",
+  "outputItemId": "herb_ninglu",
+  "outputCount": 1,
+  "suitability": {
+    "favorableBiomes": [],
+    "harshBiomes": [],
+    "dryMoistureBelow": 0,
+    "favorableMoistureAtLeast": 1,
+    "harshMultiplier": 1,
+    "normalMultiplier": 1,
+    "favorableMultiplier": 1
+  }
+}

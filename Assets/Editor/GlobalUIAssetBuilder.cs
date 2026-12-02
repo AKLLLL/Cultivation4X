@@ -19,6 +19,142 @@ public static class GlobalUIAssetBuilder
     private const string SectOrganizationBodyPath = "Assets/Resources/Prefab/UI/SectOrganizationBody.prefab";
     private const string RootPath = "Assets/Resources/Prefab/UI/UIRoot.prefab";
     private const string ScenePath = "Assets/Scenes/SampleScene.unity";
+    // 三行 30 + 24 + 24，加上下边距 14 和间距 6，共需 98；留 2 像素余量。
+    private const float DiscipleListItemHeight = 100f;
+    private const string ItemUseRowPath = DisciplePath + "/DiscipleItemUseRow.prefab";
+
+    [MenuItem("Cultivation4X/UI/Migrate Disciple Item Use")]
+    public static void MigrateDiscipleItemUse()
+    {
+        const string path = DisciplePath + "/DiscipleCenter.prefab";
+        byte[] previousBytes = System.IO.File.ReadAllBytes(path);
+        string previousText = System.Text.Encoding.UTF8.GetString(previousBytes);
+        string previousGuid = AssetDatabase.AssetPathToGUID(path);
+        HashSet<string> previousIds = PrefabObjectIds(previousText);
+        TMP_FontAsset font = AssetDatabase.LoadAssetAtPath<TMP_FontAsset>(FontPath);
+        if (font == null) throw new System.InvalidOperationException($"缺少 TMP 字体: {FontPath}");
+        DiscipleItemUseRowView row = EnsureDiscipleItemUseRow(font);
+        GameObject root = PrefabUtility.LoadPrefabContents(path);
+        try
+        {
+            DiscipleCenterView view = root.GetComponent<DiscipleCenterView>();
+            SerializedObject serialized = new SerializedObject(view);
+            TMP_Text aura = serialized.FindProperty("dailyAuraText").objectReferenceValue as TMP_Text;
+            if (aura == null) throw new System.InvalidOperationException("弟子概览缺少既有灵气文本引用");
+            AttachItemUseSection(view, aura.transform.parent, font, row);
+            PrefabUtility.SaveAsPrefabAsset(root, path, out bool saved);
+            if (!saved) throw new System.InvalidOperationException("弟子物品使用区保存失败");
+        }
+        finally { PrefabUtility.UnloadPrefabContents(root); }
+        HashSet<string> afterIds = PrefabObjectIds(System.IO.File.ReadAllText(path));
+        if (!previousIds.IsSubsetOf(afterIds) || AssetDatabase.AssetPathToGUID(path) != previousGuid)
+        {
+            System.IO.File.WriteAllBytes(path, previousBytes);
+            AssetDatabase.ImportAsset(path);
+            throw new System.InvalidOperationException("定向更新改变了旧 Prefab 对象 ID，已恢复原弟子中心");
+        }
+        AssetDatabase.SaveAssets();
+        NormalizeDiscipleItemUsePrefabs();
+        Debug.Log($"弟子物品使用区定向更新完成，保留 {previousIds.Count} 个旧对象 fileID 与 Prefab GUID。");
+    }
+
+    private static void NormalizeDiscipleItemUsePrefabs()
+    {
+        foreach (string path in new[] { DisciplePath + "/DiscipleCenter.prefab", ItemUseRowPath })
+        {
+            string yaml = System.IO.File.ReadAllText(path);
+            string normalized = System.Text.RegularExpressions.Regex.Replace(yaml, @"(?m)[ \t]+(?=\r?$)", string.Empty);
+            if (normalized == yaml) continue;
+            System.IO.File.WriteAllText(path, normalized, new System.Text.UTF8Encoding(false));
+            AssetDatabase.ImportAsset(path);
+        }
+    }
+
+    private static HashSet<string> PrefabObjectIds(string yaml) => new HashSet<string>(
+        System.Text.RegularExpressions.Regex.Matches(yaml, @"(?m)^--- !u!\d+ &(-?\d+)")
+            .Cast<System.Text.RegularExpressions.Match>().Select(match => match.Groups[1].Value));
+
+    private static DiscipleItemUseRowView EnsureDiscipleItemUseRow(TMP_FontAsset font)
+    {
+        GameObject existing = AssetDatabase.LoadAssetAtPath<GameObject>(ItemUseRowPath);
+        if (existing != null) return existing.GetComponent<DiscipleItemUseRowView>();
+        GameObject root = Panel(null, "DiscipleItemUseRow", UIComponentStyles.InfoCard);
+        VerticalLayoutGroup layout = root.AddComponent<VerticalLayoutGroup>();
+        layout.padding = new RectOffset(10, 10, 8, 8);
+        layout.spacing = 6f;
+        layout.childControlWidth = layout.childControlHeight = true;
+        layout.childForceExpandWidth = true;
+        layout.childForceExpandHeight = false;
+        root.AddComponent<LayoutElement>().flexibleHeight = 0f;
+        TMP_Text name = CreateItemUseText(root.transform, "物品 ×1", 17f, font);
+        name.gameObject.name = "ItemName";
+        name.fontStyle = FontStyles.Bold;
+        TMP_Text preview = CreateItemUseText(root.transform, "实际效果预览", 15f, font);
+        preview.gameObject.name = "Preview";
+        TMP_Text reason = CreateItemUseText(root.transform, "当前无法使用", 15f, font);
+        reason.gameObject.name = "Reason";
+        reason.color = new Color(0.94f, 0.72f, 0.48f, 1f);
+        Button use = CreateButton(root.transform, "使用", font);
+        use.name = "UseButton";
+        LayoutElement buttonSize = use.GetComponent<LayoutElement>();
+        buttonSize.minHeight = buttonSize.preferredHeight = 40f;
+        buttonSize.flexibleHeight = 0f;
+        DiscipleItemUseRowView row = root.AddComponent<DiscipleItemUseRowView>();
+        row.Configure(name, preview, reason, use);
+        PrefabUtility.SaveAsPrefabAsset(root, ItemUseRowPath, out bool saved);
+        Object.DestroyImmediate(root);
+        if (!saved) throw new System.InvalidOperationException("物品使用行 Prefab 保存失败");
+        return AssetDatabase.LoadAssetAtPath<GameObject>(ItemUseRowPath).GetComponent<DiscipleItemUseRowView>();
+    }
+
+    private static TMP_Text CreateItemUseText(Transform parent, string text, float size, TMP_FontAsset font)
+    {
+        TMP_Text label = CreateText(parent, text, size, font, -1f);
+        label.enableWordWrapping = true;
+        label.alignment = TextAlignmentOptions.TopLeft;
+        label.overflowMode = TextOverflowModes.Overflow;
+        LayoutElement layout = label.GetComponent<LayoutElement>();
+        layout.minHeight = 22f;
+        layout.flexibleHeight = 0f;
+        return label;
+    }
+
+    private static void AttachItemUseSection(DiscipleCenterView view, Transform overviewContent,
+        TMP_FontAsset font, DiscipleItemUseRowView row)
+    {
+        Transform existing = overviewContent.Find("ItemUseSection");
+        if (existing != null)
+        {
+            view.ConfigureItemUse(existing.Find("ItemUseRows").GetComponent<RectTransform>(), row,
+                existing.Find("Empty").GetComponent<TMP_Text>(), existing.Find("Feedback").GetComponent<TMP_Text>());
+            return;
+        }
+        GameObject section = new GameObject("ItemUseSection", typeof(RectTransform), typeof(VerticalLayoutGroup), typeof(LayoutElement));
+        section.transform.SetParent(overviewContent, false);
+        VerticalLayoutGroup layout = section.GetComponent<VerticalLayoutGroup>();
+        layout.spacing = 8f;
+        layout.childControlWidth = layout.childControlHeight = true;
+        layout.childForceExpandWidth = true;
+        layout.childForceExpandHeight = false;
+        section.GetComponent<LayoutElement>().flexibleHeight = 0f;
+        TMP_Text title = CreateItemUseText(section.transform, "使用物品", 18f, font);
+        title.name = "Title";
+        title.fontStyle = FontStyles.Bold;
+        TMP_Text empty = CreateItemUseText(section.transform, "仓库中暂无可使用物品。", 15f, font);
+        empty.name = "Empty";
+        TMP_Text feedback = CreateItemUseText(section.transform, string.Empty, 15f, font);
+        feedback.name = "Feedback";
+        feedback.gameObject.SetActive(false);
+        GameObject rows = new GameObject("ItemUseRows", typeof(RectTransform), typeof(VerticalLayoutGroup), typeof(LayoutElement));
+        rows.transform.SetParent(section.transform, false);
+        VerticalLayoutGroup rowsLayout = rows.GetComponent<VerticalLayoutGroup>();
+        rowsLayout.spacing = 8f;
+        rowsLayout.childControlWidth = rowsLayout.childControlHeight = true;
+        rowsLayout.childForceExpandWidth = true;
+        rowsLayout.childForceExpandHeight = false;
+        rows.GetComponent<LayoutElement>().flexibleHeight = 0f;
+        view.ConfigureItemUse(rows.GetComponent<RectTransform>(), row, empty, feedback);
+    }
 
     [MenuItem("Cultivation4X/UI/Build Global UI V1")]
     public static void Build()
@@ -70,6 +206,66 @@ public static class GlobalUIAssetBuilder
         Debug.Log("V24 宗门功能区与部门滚动主体 Prefab 迁移完成。");
     }
 
+    [MenuItem("Cultivation4X/UI/Migrate First Development V30")]
+    public static void MigrateFirstDevelopmentV30()
+    {
+        TMP_FontAsset font = AssetDatabase.LoadAssetAtPath<TMP_FontAsset>(FontPath);
+        if (font == null) throw new System.InvalidOperationException($"缺少 TMP 字体: {FontPath}");
+        GameObject monthly = PrefabUtility.LoadPrefabContents($"{MonthlyPlanPath}/MonthlyPlan.prefab");
+        try
+        {
+            MonthlyPlanPanel view = monthly.GetComponent<MonthlyPlanPanel>();
+            SerializedObject serialized = new SerializedObject(view);
+            SerializedProperty preset = serialized.FindProperty("balancedPresetButton");
+            if (preset.objectReferenceValue == null)
+            {
+                Transform library = monthly.transform.Find("MainWorkspace/TemplateLibrary");
+                if (library == null) throw new System.InvalidOperationException("月计划缺少模板列表");
+                Button button = CreateButton(library, "＋ 均衡安排", font);
+                button.transform.SetSiblingIndex(2);
+                TMP_Text help = CreateText(library, "21日修炼 / 4日宗务 / 5日自由\n创建新模板后，选择要绑定的弟子。", 13f, font, 46f);
+                help.transform.SetSiblingIndex(3);
+                help.color = new Color(0.68f, 0.71f, 0.63f, 1f);
+                preset.objectReferenceValue = button;
+                serialized.ApplyModifiedPropertiesWithoutUndo();
+            }
+            PrefabUtility.SaveAsPrefabAsset(monthly, $"{MonthlyPlanPath}/MonthlyPlan.prefab");
+        }
+        finally { PrefabUtility.UnloadPrefabContents(monthly); }
+        GameObject root = PrefabUtility.LoadPrefabContents(RootPath);
+        try
+        {
+            GlobalHudView hud = root.GetComponentInChildren<GlobalHudView>(true);
+            SerializedObject serialized = new SerializedObject(hud);
+            TMP_Text day = serialized.FindProperty("dayText").objectReferenceValue as TMP_Text;
+            if (day == null) throw new System.InvalidOperationException("UIRoot 缺少日期文本引用");
+            day.text = "第1年·第1月·第1日　今日0%";
+            PrefabUtility.SaveAsPrefabAsset(root, RootPath);
+        }
+        finally { PrefabUtility.UnloadPrefabContents(root); }
+        AssetDatabase.SaveAssets();
+        Debug.Log("V30 月计划均衡安排与日进度占位已更新；保留既有 Prefab GUID。");
+    }
+
+    [MenuItem("Cultivation4X/UI/Repair Disciple List Item Layout")]
+    public static void RepairDiscipleListItemLayout()
+    {
+        string path = $"{DisciplePath}/DiscipleListItem.prefab";
+        GameObject root = PrefabUtility.LoadPrefabContents(path);
+        try
+        {
+            LayoutElement size = root.GetComponent<LayoutElement>();
+            if (size == null || root.GetComponent<DiscipleListItemView>() == null)
+                throw new System.InvalidOperationException("弟子卡片缺少布局或视图组件");
+            size.minHeight = DiscipleListItemHeight;
+            size.preferredHeight = DiscipleListItemHeight;
+            PrefabUtility.SaveAsPrefabAsset(root, path, out bool saved);
+            if (!saved) throw new System.InvalidOperationException($"弟子卡片保存失败: {path}");
+        }
+        finally { PrefabUtility.UnloadPrefabContents(root); }
+        Debug.Log("弟子卡片高度已定向修复；保留既有对象、绑定与 Prefab GUID。");
+    }
+
     private static GameObject BuildSectOrganizationBody()
     {
         GameObject root = Panel(null, "SectOrganizationBody", UIComponentStyles.InfoCard);
@@ -77,6 +273,7 @@ public static class GlobalUIAssetBuilder
         size.flexibleWidth = 1f;
         size.flexibleHeight = 1f;
         RectTransform content = CreateScrollContent(root.transform, "OrganizationScroll", out GameObject scrollRoot);
+        scrollRoot.GetComponent<ScrollRect>().scrollSensitivity = 30f;
         Stretch(scrollRoot.GetComponent<RectTransform>());
         scrollRoot.GetComponent<LayoutElement>().flexibleWidth = 1f;
         SectOrganizationBodyView view = root.AddComponent<SectOrganizationBodyView>();
@@ -117,7 +314,7 @@ public static class GlobalUIAssetBuilder
             TMP_Text day = progress?.Find("Text")?.GetComponent<TMP_Text>();
             if (day != null)
             {
-                day.text = "第1年·第1月·第1日　06:00";
+                day.text = "第1年·第1月·第1日　今日0%";
                 LayoutElement daySize = day.GetComponent<LayoutElement>();
                 daySize.preferredWidth = 158f;
                 daySize.flexibleWidth = 0f;
@@ -254,8 +451,8 @@ public static class GlobalUIAssetBuilder
         Image image = root.GetComponent<Image>();
         image.color = new Color(0.075f, 0.105f, 0.085f, 0.96f);
         LayoutElement element = root.GetComponent<LayoutElement>();
-        element.minHeight = 94f;
-        element.preferredHeight = 94f;
+        element.minHeight = DiscipleListItemHeight;
+        element.preferredHeight = DiscipleListItemHeight;
         VerticalLayoutGroup layout = root.GetComponent<VerticalLayoutGroup>();
         layout.padding = new RectOffset(12, 12, 7, 7);
         layout.spacing = 3f;
@@ -411,6 +608,7 @@ public static class GlobalUIAssetBuilder
         TMP_Text mentalText = CreateText(overviewContent, "主修功法：未修习\n心境：100 / 100", 16, font, 54f);
         mentalText.enableWordWrapping = false;
         TMP_Text dailyAuraText = CreateText(overviewContent, "当前灵气：0 / 50　控制 0　疲劳 0", 16, font, 30f);
+        AttachItemUseSection(root.GetComponent<DiscipleCenterView>(), overviewContent, font, EnsureDiscipleItemUseRow(font));
         tabPages[0] = overviewRoot;
 
         TMP_Text[] pageTexts = new TMP_Text[2];
@@ -513,6 +711,9 @@ public static class GlobalUIAssetBuilder
         TMP_Text leftTitle = CreateText(left.transform, "计划模板列表", 21f, font, 34f);
         leftTitle.fontStyle = FontStyles.Bold;
         Button create = CreateButton(left.transform, "＋ 新建计划模板", font);
+        Button balanced = CreateButton(left.transform, "＋ 均衡安排", font);
+        TMP_Text presetHelp = CreateText(left.transform, "21日修炼 / 4日宗务 / 5日自由\n创建新模板后，选择要绑定的弟子。", 13f, font, 46f);
+        presetHelp.color = new Color(0.68f, 0.71f, 0.63f, 1f);
         RectTransform templateList = CreateScrollContent(left.transform, "TemplateScroll", out _);
         TMP_Text emptyTemplates = CreateText(templateList, "暂无计划模板", 15f, font, 38f);
 
@@ -630,7 +831,7 @@ public static class GlobalUIAssetBuilder
 
         view.Configure(templateList, emptyTemplates, nameInput, calendar.GetComponent<RectTransform>(),
             planSummary, discipleList, bindingSummary, picker, pickerList, create, copy, rename, delete,
-            trainingBrush, dutyBrush, freeBrush, addDisciple, font);
+            trainingBrush, dutyBrush, freeBrush, addDisciple, font, balanced);
         string path = $"{MonthlyPlanPath}/MonthlyPlan.prefab";
         PrefabUtility.SaveAsPrefabAsset(root, path);
         Object.DestroyImmediate(root);
@@ -732,26 +933,24 @@ public static class GlobalUIAssetBuilder
         topLayout.childAlignment = TextAnchor.MiddleCenter;
         topLayout.childControlWidth = true;
         topLayout.childControlHeight = true;
-        GameObject sectGroup = CreateTopGroup(top.transform, "SectGroup", 190f,
-            new Color(0.055f, 0.105f, 0.078f, 1f));
+        topLayout.childForceExpandWidth = false;
+        GameObject sectGroup = CreateTopGroup(top.transform, "SectGroup", 190f, Color.clear);
         TMP_Text sectName = CreateText(sectGroup.transform, "未立宗", 21, font, 44);
         sectName.fontStyle = FontStyles.Bold;
         sectName.GetComponent<LayoutElement>().flexibleWidth = 1f;
         TMP_Text context = CreateText(top.transform, "世界地图", 22, font, 50);
         context.alignment = TextAlignmentOptions.Center;
         context.GetComponent<LayoutElement>().flexibleWidth = 1f;
-        GameObject resourceGroup = CreateTopGroup(top.transform, "ResourceGroup", 245f,
-            new Color(0.060f, 0.115f, 0.085f, 1f));
+        GameObject resourceGroup = CreateTopGroup(top.transform, "ResourceGroup", 245f, Color.clear);
+        resourceGroup.GetComponent<LayoutElement>().flexibleWidth = 1f;
         TMP_Text resources = CreateText(resourceGroup.transform, "灵石 0　材料 0　弟子 0", 15, font, 44);
         resources.GetComponent<LayoutElement>().flexibleWidth = 1f;
-        GameObject progressGroup = CreateTopGroup(top.transform, "ProgressGroup", 250f,
-            new Color(0.050f, 0.095f, 0.075f, 1f));
+        GameObject progressGroup = CreateTopGroup(top.transform, "ProgressGroup", 250f, Color.clear);
         Button eventButton = CreateButton(progressGroup.transform, "事件 0", font);
         ConfigureHudButton(eventButton, 76f);
-        TMP_Text day = CreateText(progressGroup.transform, "第1年·第1月·第1日　06:00", 15, font, 44);
+        TMP_Text day = CreateText(progressGroup.transform, "第1年·第1月·第1日　今日0%", 15, font, 44);
         day.GetComponent<LayoutElement>().preferredWidth = 158f;
-        GameObject actionGroup = CreateTopGroup(top.transform, "ActionGroup", 310f,
-            new Color(0.115f, 0.095f, 0.045f, 1f));
+        GameObject actionGroup = CreateTopGroup(top.transform, "ActionGroup", 310f, Color.clear);
         Button endDay = CreateButton(actionGroup.transform, "暂停", font);
         ConfigureHudButton(endDay, 54f);
         Button settlement = CreateButton(actionGroup.transform, "结算", font);
@@ -765,21 +964,23 @@ public static class GlobalUIAssetBuilder
 
         GameObject rail = Panel(shell.transform, "NavigationRail", new Color(0.028f, 0.060f, 0.047f, 0.985f));
         RectTransform railRect = rail.GetComponent<RectTransform>();
-        railRect.anchorMin = Vector2.zero; railRect.anchorMax = new Vector2(0.06f, 0.93f);
-        railRect.offsetMin = railRect.offsetMax = Vector2.zero;
+        railRect.anchorMin = new Vector2(0f, 0.93f); railRect.anchorMax = new Vector2(0.06f, 0.93f);
+        railRect.pivot = new Vector2(0.5f, 1f);
+        railRect.anchoredPosition = Vector2.zero;
+        railRect.sizeDelta = new Vector2(0f, 356f);
         VerticalLayoutGroup railLayout = rail.AddComponent<VerticalLayoutGroup>();
-        railLayout.padding = new RectOffset(8, 8, 16, 16);
-        railLayout.spacing = 10f;
+        railLayout.padding = new RectOffset(8, 8, 12, 12);
+        railLayout.spacing = 4f;
         railLayout.childControlWidth = true;
         railLayout.childForceExpandWidth = true;
         railLayout.childControlHeight = true;
         railLayout.childForceExpandHeight = false;
-        Button map = NavigationButton(rail.transform, "图\n地图", font);
-        Button sect = NavigationButton(rail.transform, "宗\n宗门", font);
-        Button disciple = NavigationButton(rail.transform, "人\n弟子", font);
-        Button plan = NavigationButton(rail.transform, "月\n计划", font);
-        Button mission = NavigationButton(rail.transform, "任\n任务", font);
-        Button resource = NavigationButton(rail.transform, "库\n资源", font);
+        Button map = NavigationButton(rail.transform, "地图", font);
+        Button sect = NavigationButton(rail.transform, "宗门", font);
+        Button disciple = NavigationButton(rail.transform, "弟子", font);
+        Button plan = NavigationButton(rail.transform, "计划", font);
+        Button mission = NavigationButton(rail.transform, "任务", font);
+        Button resource = NavigationButton(rail.transform, "资源", font);
 
         Button returnButton = CreateButton(shell.transform, "返回地图", font);
         RectTransform returnRect = returnButton.GetComponent<RectTransform>();
@@ -1092,8 +1293,8 @@ public static class GlobalUIAssetBuilder
     {
         Button button = CreateButton(parent, label, font);
         LayoutElement element = button.GetComponent<LayoutElement>();
-        element.preferredHeight = 78f;
-        element.minHeight = 64f;
+        element.preferredHeight = 52f;
+        element.minHeight = 52f;
         return button;
     }
 

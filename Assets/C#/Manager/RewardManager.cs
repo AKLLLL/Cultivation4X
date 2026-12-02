@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using UnityEngine;
 
 
@@ -26,33 +27,33 @@ public class RewardManager : MonoBehaviour
     /// <param name="reward">任务最终奖励</param>
     public void GiveReward(NPCRuntime npc, Reward reward)
     {
-        if (npc == null)
-        {
-            Debug.LogWarning("RewardManager：NPC为空。");
-            return;
-        }
+        TryGiveReward(npc, reward);
+    }
 
-        if (reward == null)
-        {
-            Debug.LogWarning("RewardManager：Reward为空。");
-            return;
-        }
-        // 发放物品
-        foreach (ItemReward item in reward.Items)
-        {
-            Debug.Log($"准备发放物品：{item.itemId} × {item.count}");
-            WarehouseManager.Instance.AddItem(
-                item.itemId,
-                item.count
-            );
-        }
-
-        Debug.Log($"奖励发放完成：{npc.Data.npcName}");
+    /// <summary>只提交完整物品奖励；任务终态与保存由调用方负责。</summary>
+    public bool TryGiveReward(NPCRuntime npc, Reward reward)
+    {
+        if (npc == null || WarehouseManager.Instance == null ||
+            !TryBuildOperations(reward, out List<InventoryOperation> operations)) return false;
+        return WarehouseManager.Instance.TryApplyBatch(operations).Success;
     }
 
     public bool CanGiveReward(Reward reward)
     {
-        return reward != null && WarehouseManager.Instance != null &&
-               WarehouseManager.Instance.CanAddRewards(reward.Items);
+        return WarehouseManager.Instance != null &&
+            TryBuildOperations(reward, out List<InventoryOperation> operations) &&
+            WarehouseManager.Instance.PreviewBatch(operations).Success;
+    }
+
+    private static bool TryBuildOperations(Reward reward, out List<InventoryOperation> operations)
+    {
+        operations = new List<InventoryOperation>();
+        if (reward == null) return false;
+        foreach (ItemReward item in reward.Items ?? new List<ItemReward>())
+        {
+            if (item == null || item.count <= 0) return false;
+            operations.Add(new InventoryOperation(item.itemId, item.count));
+        }
+        return true;
     }
 }

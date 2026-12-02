@@ -1,0 +1,12 @@
+{
+    "itemId": "herb_ninglu",
+    "itemName": "凝露草",
+    "description": "青石村山野的药草。留给一名弟子在指定的修炼日服用，当次纳气收益增加一半。曾做过药童的真传也能将它移栽入圃。",
+    "itemType": "Herb",
+    "tags": ["spiritual_material"],
+    "quality": "Normal",
+    "rank": 1,
+    "stackable": true,
+    "maxStack": 999,
+    "icon": "Icons/herb_002"
+}

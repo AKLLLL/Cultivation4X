@@ -1,0 +1,9 @@
+{
+  "id": "mountain_order",
+  "name": "村寨派遣",
+  "description": "点名并指定路线，到达目的地后执行命令。",
+  "isPlayerAssignable": false,
+  "needDays": 1,
+  "nodes": [],
+  "itemRewards": []
+}

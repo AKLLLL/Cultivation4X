@@ -1090,6 +1090,110 @@ public class TerrainRenderingTests
     }
 
     [Test]
+    public void SingleMountain_RouteConnectsAdjacentHexesAndClearsUnreachableDrafts()
+    {
+        WorldMap map = BuildMap(LandformType.Plain, LandformType.Plain, LandformType.Plain);
+        map.generationSettings = MapGenerationSettings.ForSingleMountain(48621);
+        var root = new GameObject("VillageRouteFixture");
+        var selection = root.AddComponent<WorldMapSelectionOverlayRenderer>();
+        try
+        {
+            selection.RenderVillageRoute(map, new[] { 0, 1, 2 });
+            Transform route = root.transform.Find("VillageRoute");
+            Assert.NotNull(route);
+            Assert.IsNull(route.GetComponent<Collider>());
+            selection.RenderVillageRoute(map, new[] { 0, 1, 2 });
+            Assert.AreSame(route, root.transform.Find("VillageRoute"));
+            selection.RenderVillageRoute(map, new[] { 0, 2 });
+            Assert.IsNull(root.transform.Find("VillageRoute"));
+        }
+        finally { UnityEngine.Object.DestroyImmediate(root); }
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public void SingleMountain_SurfaceStaysCoplanarThroughSelectionAndZoom(bool sectOpening)
+    {
+        WorldMap map = BuildMap(LandformType.DeepWater, LandformType.Coast, LandformType.Mountain);
+        map.generationSettings = sectOpening ? MapGenerationSettings.ForSectOpening(48621) :
+            MapGenerationSettings.ForSingleMountain(48621);
+        GameObject root = new GameObject("SingleMountainSurfaceTest");
+        var renderer = root.AddComponent<TerrainRenderer>();
+        GameObject cameraRoot = new GameObject("SingleMountainPickCamera");
+        Camera camera = cameraRoot.AddComponent<Camera>();
+        try
+        {
+            Camera main = Camera.main;
+            if (main != null) main.tag = "Untagged";
+            try
+            {
+                camera.tag = "MainCamera";
+                camera.aspect = 16f / 9f;
+                renderer.Render(map);
+                Assert.That(camera.orthographic, Is.True);
+                Assert.That(Vector3.Dot(camera.transform.forward, Vector3.down), Is.GreaterThan(0.999f));
+                Assert.That(renderer.RestoreCameraView(Vector3.zero, 4f), Is.True);
+                foreach (MeshFilter filter in root.GetComponentsInChildren<MeshFilter>(true))
+                    Assert.That(filter.sharedMesh.vertices.All(v => Mathf.Abs(v.y) < 0.00001f), Is.True);
+                foreach (WorldCell cell in map.cells)
+                {
+                    Assert.AreEqual(0f, TerrainRenderer.PresentationSurfaceHeight(map, cell));
+                    Vector2 center = HexGeometry.GetCenter(cell);
+                    Vector2 insideCorner = Vector2.Lerp(center, HexGeometry.GetCorners(center)[0], 0.97f);
+                    Vector3 screen = camera.WorldToScreenPoint(new Vector3(insideCorner.x, 0f, insideCorner.y));
+                    Assert.IsTrue(renderer.TryPickCell(camera, screen, out int picked));
+                    Assert.AreEqual(cell.index, picked);
+                }
+                Vector3 outsideLeft = camera.WorldToScreenPoint(new Vector3(-0.92f, 0f, 0f));
+                Assert.IsFalse(renderer.TryPickCell(camera, outsideLeft, out int outside));
+                Assert.AreEqual(-1, outside);
+                Assert.AreEqual(0.5f, map.cells[2].height, "生成快照的高度应保留");
+            }
+            finally
+            {
+                camera.tag = "Untagged";
+                if (main != null) main.tag = "MainCamera";
+            }
+        }
+        finally
+        {
+            UnityEngine.Object.DestroyImmediate(root);
+            UnityEngine.Object.DestroyImmediate(cameraRoot);
+        }
+    }
+
+    [Test]
+    public void SingleMountain_MarkersFollowActorAndHideAnonymousSites()
+    {
+        WorldMap map = BuildMap(LandformType.Plain, LandformType.Plain, LandformType.Plain);
+        map.generationSettings = MapGenerationSettings.ForSingleMountain(48621);
+        var progress = new WorldMapProgressState();
+        progress.mapSites.Add(new MapSiteData { siteType = MapSiteType.BeastLair, cellIndex = 2,
+            revealState = MapContentRevealState.Hinted });
+        var founding = new FoundingState { sectCreated = true, selectedWorldCellIndex = 0 };
+        var actor = new CharacterState { characterId = "founder", displayName = "阿青", mountainCellIndex = 0 };
+        var root = new GameObject("SingleMountainMarkers");
+        var icons = root.AddComponent<MapIconRenderer>();
+        try
+        {
+            icons.Render(map, progress);
+            Assert.IsNull(root.transform.Find("SiteHint_2"));
+            icons.RefreshVillageMarkers(map, founding, new[] { actor }, new[] { 2 }, id => false);
+            var marker = root.transform.Find("VillageMarker-actor-founder");
+            Assert.IsNotNull(marker);
+            var initial = marker.localPosition;
+            Assert.IsNotNull(root.transform.Find("VillageMarker-raider-2"));
+            actor.mountainCellIndex = 1;
+            icons.RefreshVillageMarkers(map, founding, new[] { actor }, new int[0], id => true);
+            Assert.AreEqual(marker, root.transform.Find("VillageMarker-actor-founder"));
+            Assert.Greater(marker.localPosition.x - initial.x, 1f);
+            Assert.AreEqual("伤", marker.GetComponentInChildren<TextMesh>().text);
+            Assert.IsNull(root.transform.Find("VillageMarker-raider-2"));
+        }
+        finally { UnityEngine.Object.DestroyImmediate(root); }
+    }
+
+    [Test]
     public void Renderer_RenderCreatesChunkAndClearRemovesIt()
     {
         WorldMap map = BuildMap(LandformType.DeepWater, LandformType.Plain, LandformType.Mountain);

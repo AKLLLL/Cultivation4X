@@ -29,10 +29,11 @@ public sealed class MainMenuPanel : MonoBehaviour
         rect.sizeDelta = new Vector2(420f, 300f);
         VerticalLayoutGroup layout = panel.GetComponent<VerticalLayoutGroup>();
         layout.childAlignment = TextAnchor.MiddleCenter;
+        layout.childControlWidth = layout.childControlHeight = true;
+        layout.childForceExpandWidth = true;
         layout.spacing = 16f;
 
         RuntimeUIFactory.Text(panel, "修仙宗门", 40, 64);
-        RuntimeUIFactory.Text(panel, "洞府立宗 · 从零开始", 20, 40);
         startButton = RuntimeUIFactory.Button(panel, "开始新游戏", 52);
         startButton.onClick.AddListener(StartNewGame);
         panel.gameObject.SetActive(false);

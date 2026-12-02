@@ -30,6 +30,18 @@ public sealed class DiscipleHistoryItemSnapshot
     public bool isMajor;
 }
 
+public sealed class DiscipleItemUseSnapshot
+{
+    public string itemId;
+    public string name;
+    public int count;
+    public string preview;
+    public string reason;
+    public bool canUse;
+    internal List<int> trainingDates;
+    internal int bookedTrainingDay;
+}
+
 public sealed class DiscipleCenterSnapshot
 {
     public readonly List<DiscipleListItemSnapshot> disciples = new List<DiscipleListItemSnapshot>();
@@ -62,6 +74,8 @@ public sealed class DiscipleCenterSnapshot
     public string currentPlan;
     public string nextPlan;
     public readonly List<DiscipleHistoryItemSnapshot> historyItems = new List<DiscipleHistoryItemSnapshot>();
+    public readonly List<DiscipleItemUseSnapshot> usableItems = new List<DiscipleItemUseSnapshot>();
+    public string itemUseFeedback;
 
     public bool HasSelection => !string.IsNullOrWhiteSpace(selectedCharacterId);
 }
@@ -91,7 +105,7 @@ public static class DiscipleCenterSnapshotBuilder
             {
                 characterId = npc.CharacterId,
                 name = DisplayName(npc),
-                realm = $"{Realm(npc)} · 纳气 {npc.Character.naqiProgress:0}%",
+                realm = $"{Realm(npc)} · 战力 {npc.CombatPower}（修炼+{CharacterCapabilityRules.CalculateCultivationCombatPower(npc)}）",
                 state = State(npc.State),
                 activity = current == null ? "自由 · 自由活动" :
                     $"{DiscipleCurrentStateBuilder.ActivityName(current.actualActivity)} · {current.currentActionDisplayName}",
@@ -132,7 +146,41 @@ public static class DiscipleCenterSnapshotBuilder
         BuildObservation(selected, day, out snapshot.currentAction, out snapshot.currentPlan,
             out snapshot.nextPlan);
         snapshot.observation = $"{snapshot.currentAction}\n\n{snapshot.currentPlan}\n\n{snapshot.nextPlan}";
+        BuildUsableItems(snapshot, character, day);
         return snapshot;
+    }
+
+    private static void BuildUsableItems(DiscipleCenterSnapshot snapshot, CharacterState character, int day)
+    {
+        WarehouseData warehouse = WarehouseManager.Instance?.GetWarehouseData();
+        foreach (ItemStack stack in (warehouse?.items ?? new List<ItemStack>()).OrderBy(item => item.itemId, StringComparer.Ordinal))
+        {
+            ItemData item = ItemDatabase.FindDefinition(stack.itemId);
+            if (stack.itemId == NingluStock.ItemId && stack.count > 0)
+            {
+                var dates = NingluTrainingRules.TrainingDates(character.characterId, day);
+                int booked = character.ningluTrainingDay;
+                int available = NingluStock.Available;
+                string reason = null;
+                if (booked == 0 && available <= 0) reason = "库存已安排给其他弟子或药圃";
+                else if (booked == 0 && dates.Count == 0) reason = "请先在月计划给这名弟子排一个修炼日";
+                snapshot.usableItems.Add(new DiscipleItemUseSnapshot
+                {
+                    itemId = stack.itemId, name = item?.itemName ?? "凝露草", count = stack.count,
+                    preview = booked > 0 ? $"已安排于{GameCalendarRules.FromActiveDay(booked, 0f).DateLabel}服用 1 株" :
+                        $"可安排 {available} 株 · 在选定修炼日服用，当次纳气 +50%",
+                    reason = reason, canUse = reason == null, trainingDates = dates, bookedTrainingDay = booked
+                });
+                continue;
+            }
+            if (stack.count <= 0 || item?.use == null) continue;
+            ItemUsePreview preview = ItemUseService.Query(stack.itemId, snapshot.selectedCharacterId);
+            snapshot.usableItems.Add(new DiscipleItemUseSnapshot
+            {
+                itemId = stack.itemId, name = item.itemName, count = stack.count,
+                preview = preview.Summary, reason = preview.Reason, canUse = preview.CanUse
+            });
+        }
     }
 
     private static void BuildGrowth(DiscipleCenterSnapshot snapshot, CharacterState character,
@@ -168,12 +216,12 @@ public static class DiscipleCenterSnapshotBuilder
             string.Join("\n", stats.actionCounts.OrderByDescending(item => item.count)
                 .ThenBy(item => item.actionId, StringComparer.Ordinal).Take(5)
                 .Select(item => $"{item.displayName ?? item.actionId} ×{item.count}"));
-        int occupied = stats.missionDays + stats.recoveryDays;
+        int occupied = stats.missionDays + stats.recoveryDays + stats.threatResponseDays;
         string evidence = $"安排修炼 {stats.plannedTrainingDays} 日，实际完成 {stats.actualTrainingDays} 日" +
-            (occupied > 0 ? $"；Mission或休养占用 {occupied} 日" : "；未记录Mission或休养占用") + "。";
+            (occupied > 0 ? $"；任务、应战或休养占用 {occupied} 日" : "；未记录任务、应战或休养占用") + "。";
         return $"计划日数\n修炼 {stats.plannedTrainingDays}　宗务 {stats.plannedSectDutyDays}　自由 {stats.plannedFreeDays}\n\n" +
                $"实际日数\n修炼 {stats.actualTrainingDays}　宗务 {stats.actualSectDutyDays}　自由 {stats.actualFreeDays}　" +
-               $"Mission {stats.missionDays}　休养 {stats.recoveryDays}\n\n" +
+               $"任务 {stats.missionDays}　应战 {stats.threatResponseDays}　休养 {stats.recoveryDays}\n\n" +
                $"累计成长\n纳气 +{stats.naqiGain:0.0}%　灵气控制 +{stats.auraControlGain:0.0}　" +
                $"功法理解 +{stats.techniqueProgressGain:0.0}　疲劳峰值 {stats.maxFatigue:0.0}\n\n" +
                $"主要行动\n{actions}\n\n结算证据\n{evidence}";
@@ -199,7 +247,8 @@ public static class DiscipleCenterSnapshotBuilder
         FoundingFeatureDefinition feature = FoundingRules.GetFeature(npc.Character.initialFeatureId);
         string featureText = feature == null ? "无" : $"{feature.name}：{feature.description}";
         return $"力量：{npc.Attack}\n敏捷：{npc.Agility}\n根骨：{npc.Physique}\n悟性：{npc.Comprehension}\n" +
-               $"战斗悟性：{npc.CombatComprehension}\n战斗经验：{npc.CombatExperience}\n战力：{npc.CombatPower}\n" +
+               $"战斗悟性：{npc.CombatComprehension}\n战斗经验：{npc.CombatExperience}\n总战力：{npc.CombatPower}\n" +
+               $"其中修炼贡献：{CharacterCapabilityRules.CalculateCultivationCombatPower(npc)}\n" +
                $"灵根：{FoundingRules.SpiritRootName(npc.SpiritRootQuality)}\n\n性格：{personality}\n初始特点：{featureText}\n经历特质：{experiences}";
     }
 

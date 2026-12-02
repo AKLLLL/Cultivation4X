@@ -122,14 +122,17 @@ public class MissionNodePanel : MonoBehaviour
 
 
 
-        currentMission.SelectOption(index);
-
-
-
-        gameObject.SetActive(false);
-
-
+        Mission selected = currentMission;
+        selected.SelectOption(index);
+        if (selected.State == MissionState.WaitingNode && selected.CurrentNode != null)
+        {
+            // 失败预检或同日连续节点仍需要选择，不覆盖刚刚重新打开的面板。
+            Show(selected);
+            return;
+        }
+        if (MissionManager.Instance?.TryOpenNextPendingNode() == true) return;
         currentMission = null;
+        gameObject.SetActive(false);
 
     }
 

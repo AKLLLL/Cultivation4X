@@ -7,7 +7,8 @@ public enum DiscipleActivityKind
     SectDuty,
     Free,
     Mission,
-    Recovery
+    Recovery,
+    ThreatResponse
 }
 
 public enum ExperienceType
@@ -144,6 +145,7 @@ public class DiscipleMonthlyStats
     public int actualFreeDays;
     public int missionDays;
     public int recoveryDays;
+    public int threatResponseDays;
     public float naqiGain;
     public float auraControlGain;
     public float techniqueProgressGain;

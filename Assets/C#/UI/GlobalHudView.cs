@@ -176,13 +176,21 @@ public sealed class GlobalHudView : MonoBehaviour
 
     public void RefreshWindowState()
     {
-        if (contextTitleText != null) contextTitleText.text = manager == null ? "世界地图" : manager.CurrentScreenTitle;
+        if (contextTitleText != null)
+        {
+            bool inScreen = manager != null && manager.HasOpenScreens;
+            contextTitleText.gameObject.SetActive(inScreen);
+            if (inScreen) contextTitleText.text = manager.CurrentScreenTitle;
+        }
         if (returnToMapButton != null) returnToMapButton.gameObject.SetActive(manager != null && manager.HasOpenScreens);
         SetSelected(mapButton, manager == null || !manager.HasOpenScreens);
         SetSelected(sectButton, manager != null && manager.HasOpenScreens && manager.CurrentScreenTitle.Contains("宗门"));
         SetSelected(discipleButton, manager?.CurrentScreenId == UIWindowId.DiscipleCenter);
         SetSelected(monthlyPlanButton, manager?.CurrentScreenId == UIWindowId.MonthlyPlan);
         bool navigationAllowed = manager == null || !manager.HasOpenModals;
+        bool legacyNavigation = !MountainOrders.IsMountain;
+        foreach (Button button in new[] { sectButton, discipleButton, monthlyPlanButton, missionButton, resourceButton })
+            if (button != null) button.gameObject.SetActive(legacyNavigation);
         if (mapButton != null) mapButton.interactable = navigationAllowed;
         if (sectButton != null) sectButton.interactable = navigationAllowed;
         if (discipleButton != null) discipleButton.interactable = navigationAllowed;
@@ -200,6 +208,8 @@ public sealed class GlobalHudView : MonoBehaviour
         int materials = WarehouseManager.Instance?.GetItemCount(FacilityRules.BasicMaterialId) ?? 0;
         int disciples = NPCManager.Instance?.GetAllNPC().Count(item => item?.Character?.IsAlive == true) ?? 0;
         if (resourceText != null) resourceText.text = $"灵石 {stones}　材料 {materials}　弟子 {disciples}";
+        if (MountainOrders.IsMountain && resourceText != null && player?.founding != null)
+            resourceText.text = $"村民 {player.founding.village.population}　修炼者 {disciples}　材料 {materials}";
         RefreshTimeControls();
         if (eventText != null) eventText.text = $"事件 {EventManager.Instance?.GetInbox().Count ?? 0}";
         RefreshWindowState();
@@ -210,8 +220,8 @@ public sealed class GlobalHudView : MonoBehaviour
         TimeManager time = TimeManager.Instance;
         if (dayText != null)
         {
-            GameDateTime current = time?.CurrentDateTime ?? GameCalendarRules.FromActiveDay(1, 6f);
-            dayText.text = $"{current.DateLabel}　{current.TimeLabel}";
+            GameDateTime current = time?.CurrentDateTime ?? GameCalendarRules.FromActiveDay(1, 0f);
+            dayText.text = $"{current.DateLabel}　今日 {Mathf.FloorToInt((time?.DayProgress ?? 0f) * 100f)}%";
         }
         if (settlementButton != null)
         {

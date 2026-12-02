@@ -17,45 +17,15 @@ public static class DiscipleMissionBridge
     /// </summary>
     public static Mission StartAutonomousMission(ActionDefinition action, NPCRuntime npc, out string reason)
     {
-        reason = null;
-        if (action == null) { reason = "行动配置为空"; return null; }
-        if (npc == null || !npc.CanDispatch()) { reason = "弟子当前无法执行任务"; return null; }
         if (MissionManager.Instance == null) { reason = "任务系统未初始化"; return null; }
-
-        Mission mission = MissionManager.Instance.CreateMission(action.missionId);
-        if (mission == null) { reason = "任务模板不存在"; return null; }
-        if (!CanStartData(mission.Data, out reason)) return null;
-        int day = TimeManager.Instance == null ? 0 : TimeManager.Instance.CurrentDay;
-        if (!MonthlyPlanRules.CanStartAutonomousMission(npc, mission.Data.needDays, day, out reason)) return null;
-
-        mission.StartMission(npc);
-        MissionManager.Instance.AddActiveMission(mission);
-        EventManager.Instance?.TryTriggerSource(EventSource.MissionStart, npc);
-        DiscipleAIDebug.Log($"{npc.Character.displayName} 自主开始: {mission.Data.name}");
-        return mission;
+        return MissionManager.Instance.TryStartAutonomousMission(action, npc, out reason);
     }
 
-    private static bool CanStartData(MissionData data, out string reason)
+    internal static Mission StartAutonomousMission(ActionDefinition action, NPCRuntime npc, int settledDay, out string reason)
     {
-        if (data == null) { reason = "任务配置为空"; return false; }
-        if (data.nodes != null && data.nodes.Count > 0) { reason = "任务包含节点"; return false; }
-        if (data.itemCosts != null && data.itemCosts.Count > 0)
-        { reason = "需要消耗资源"; return false; }
-        if (data.isFacilityAction)
-        {
-            if (data.requiresFacility && PlayerManager.Instance?.HasFacility(data.requiredFacility) != true)
-            { reason = "对应宗门功能尚未开放"; return false; }
-            bool occupied = MissionManager.Instance.GetActiveMissions().Any(mission =>
-                mission?.Data != null && mission.Data.isFacilityAction &&
-                mission.Data.requiredFacility == data.requiredFacility &&
-                (mission.State == MissionState.Active || mission.State == MissionState.WaitingNode ||
-                 mission.State == MissionState.AwaitingReward));
-            if (occupied) { reason = "设施正在使用"; return false; }
-        }
-        reason = null;
-        return true;
+        if (MissionManager.Instance == null) { reason = "任务系统未初始化"; return null; }
+        return MissionManager.Instance.TryStartAutonomousMission(action, npc, settledDay, out reason);
     }
-
     /// <summary>
     /// 确定性社交目标：characterId 升序第一个“非自己、存活、双方无任何关系记录”的弟子。
     /// </summary>

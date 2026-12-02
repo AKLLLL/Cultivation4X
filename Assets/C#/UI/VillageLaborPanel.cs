@@ -18,6 +18,7 @@ public sealed class VillageLaborPanel : MonoBehaviour
     private TMP_Text laborText;
     private TMP_Text feedbackText;
     private WorldLocation village;
+    private PlayerManager laborSource;
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
     private static void Bootstrap()
@@ -39,7 +40,7 @@ public sealed class VillageLaborPanel : MonoBehaviour
 
         RuntimeUIFactory.Text(panel, "青石村劳动力", 28, 44);
         laborText = RuntimeUIFactory.Text(panel, "可用劳动力：--", 20, 40);
-        AddLaborButton(panel, "开垦灵田", 0);
+        AddLaborButton(panel, "开垦山脚田地", 0);
         AddLaborButton(panel, "采集材料", 1);
         AddLaborButton(panel, "修建设施", 2);
         feedbackText = RuntimeUIFactory.Text(panel, string.Empty, 16, 56);
@@ -51,6 +52,12 @@ public sealed class VillageLaborPanel : MonoBehaviour
     public void Open(WorldLocation location)
     {
         village = location;
+        if (laborSource != PlayerManager.Instance)
+        {
+            if (laborSource != null) laborSource.OnFoundingChanged -= RefreshVisibleLabor;
+            laborSource = PlayerManager.Instance;
+            if (laborSource != null) laborSource.OnFoundingChanged += RefreshVisibleLabor;
+        }
         RefreshLaborText();
         feedbackText.text = string.Empty;
         if (UIManager.Instance != null) UIManager.Instance.OpenPanel(panel.gameObject, Close);
@@ -87,6 +94,16 @@ public sealed class VillageLaborPanel : MonoBehaviour
         missions.TriggerLaborMission(missionId);
         feedbackText.text = "已派遣村民执行，随时间推进完成。";
         RefreshLaborText();
+    }
+
+    private void RefreshVisibleLabor()
+    {
+        if (panel != null && panel.gameObject.activeInHierarchy) RefreshLaborText();
+    }
+
+    private void OnDestroy()
+    {
+        if (laborSource != null) laborSource.OnFoundingChanged -= RefreshVisibleLabor;
     }
 
     private void RefreshLaborText()

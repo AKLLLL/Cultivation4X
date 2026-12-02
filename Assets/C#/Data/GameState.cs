@@ -5,9 +5,9 @@ using Cultivation4X.WorldMap;
 public static class SaveDataVersion
 {
     /// <summary>
-    /// 25：加入阶段性修行叙事、经历保留策略和月度叙事幂等状态，不兼容旧档。
+    /// 36：正式宗门药田开垦占用青石村劳力，完工后再试种或移栽。
     /// </summary>
-    public const int Current = 25;
+    public const int Current = 36;
 }
 
 [Serializable]
@@ -48,6 +48,8 @@ public class MissionSaveData
     public Reward reward;
     public bool hasCapabilitySnapshot;
     public int capabilityScore;
+    public int cultivationCombatPowerContribution;
     public MissionResultTier resultTier;
     public MapMissionContext mapContext;
+    public MountainOrderState mountainOrder;
 }

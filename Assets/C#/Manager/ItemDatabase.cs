@@ -89,11 +89,34 @@ public class ItemDatabase : MonoBehaviour
     public ItemData GetItem(string id)
     {
         EnsureLoaded();
-        if (items.TryGetValue(id, out ItemData item))
+        if (!string.IsNullOrWhiteSpace(id) && items.TryGetValue(id, out ItemData item))
             return item;
 
         Debug.LogWarning($"不存在物品：{id}");
 
         return null;
     }
+
+    /// <summary>初始化前也读取同一份物品定义，不建立第二个持久化目录。</summary>
+    public static ItemData FindDefinition(string id)
+    {
+        if (string.IsNullOrWhiteSpace(id)) return null;
+        if (Instance != null)
+        {
+            Instance.EnsureLoaded();
+            return Instance.items.TryGetValue(id, out ItemData definition) ? definition : null;
+        }
+        foreach (TextAsset file in Resources.LoadAll<TextAsset>("Configs/Items"))
+        {
+            try
+            {
+                ItemData definition = JsonConvert.DeserializeObject<ItemData>(file.text);
+                if (definition?.itemId == id) return definition;
+            }
+            catch (JsonException) { }
+        }
+        return null;
+    }
+
+    public static bool IsKnownItem(string id) => FindDefinition(id) != null;
 }

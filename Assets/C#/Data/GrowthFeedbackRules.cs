@@ -204,33 +204,37 @@ public static class DiscipleCurrentStateBuilder
         if (npc?.Character == null) return null;
         CharacterState character = npc.Character;
         DiscipleDailySchedule schedule = TimeManager.Instance?.GetSchedule(npc.CharacterId);
-        float hour = TimeManager.Instance?.CurrentHour ?? 6f;
-        DailyScheduleSegment segment = schedule?.SegmentAt(hour);
-        DiscipleActivityKind actual = ActivityKind(schedule?.activity ?? MonthlyActivityType.Free);
+        int day = TimeManager.Instance?.SettlementDay ?? 1;
+        MonthlyActivityType planned = schedule?.activity ?? MonthlyPlanRules.ActivityFor(npc, day);
+        DailyScheduleSegment segment = schedule?.segments?.FirstOrDefault();
+        DiscipleActivityKind actual = ActivityKind(planned);
         string actionId = segment?.actionId;
         string actionName = segment?.label;
-        Mission mission = npc.CurrentMission;
-        if (mission != null && (mission.State == MissionState.Active || mission.State == MissionState.WaitingNode))
+        ActionOccupancyResult occupation = ActionOccupancyRules.Query(npc, day);
+        Mission mission = occupation.Mission;
+        if (occupation.Kind == ActionOccupancyKind.ThreatResponse)
+        {
+            actual = DiscipleActivityKind.ThreatResponse;
+            actionId = "threat_response";
+            actionName = "应战";
+        }
+        else if (occupation.Kind == ActionOccupancyKind.Mission)
         {
             actual = DiscipleActivityKind.Mission;
             actionId = mission.Data?.id;
             actionName = mission.Data?.name ?? "执行任务";
         }
-        else if (!character.IsAlive || npc.State != NPCState.Idle || character.health != HealthState.Healthy)
+        else if (occupation.OccupiesDay)
         {
             actual = DiscipleActivityKind.Recovery;
             actionId = "recovery";
-            actionName = character.IsAlive ? HealthName(character.health) : "已故";
-        }
-        else if (hour < 6f || hour >= 20f)
-        {
-            actual = DiscipleActivityKind.Recovery;
-            actionId = "rest";
-            actionName = "休息";
+            actionName = occupation.Reason;
         }
         else if (string.IsNullOrWhiteSpace(actionName))
         {
-            actionId = schedule?.cultivationActionId;
+            actionId = schedule?.cultivationActionId ??
+                (planned == MonthlyActivityType.Training ? DailyCultivationSimulator.SelectActionId(npc, day) :
+                    planned == MonthlyActivityType.SectDuty ? "sect_general_maintenance" : "free_day");
             actionName = actual == DiscipleActivityKind.Training ? DailyCultivationSimulator.ActionName(actionId) :
                 actual == DiscipleActivityKind.SectDuty ? "宗门事务" : "自由活动";
         }
@@ -242,7 +246,7 @@ public static class DiscipleCurrentStateBuilder
             displayName = character.displayName,
             realmDisplayName = character.realm == CultivationRealm.QiRefining ? $"练气{character.realmLayer}层" : character.realm.ToString(),
             naqiProgress = character.naqiProgress,
-            scheduledActivity = schedule?.activity ?? MonthlyPlanRules.ActivityFor(npc, TimeManager.Instance?.ActiveDay ?? 1),
+            scheduledActivity = planned,
             actualActivity = actual,
             currentActionId = actionId,
             currentActionDisplayName = actionName,
@@ -275,22 +279,11 @@ public static class DiscipleCurrentStateBuilder
             case DiscipleActivityKind.SectDuty: return "宗务";
             case DiscipleActivityKind.Mission: return "任务";
             case DiscipleActivityKind.Recovery: return "休养";
+            case DiscipleActivityKind.ThreatResponse: return "应战";
             default: return "自由";
         }
     }
 
-    private static string HealthName(HealthState health)
-    {
-        switch (health)
-        {
-            case HealthState.LightInjury: return "轻伤休养";
-            case HealthState.HeavyInjury: return "重伤休养";
-            case HealthState.SeriousInjury: return "严重受伤";
-            case HealthState.PermanentTrauma: return "永久创伤";
-            case HealthState.Dead: return "已故";
-            default: return "休养";
-        }
-    }
 }
 
 public static class GrowthFeedbackRules
@@ -383,6 +376,7 @@ public static class GrowthFeedbackRules
             case DiscipleActivityKind.SectDuty: stats.actualSectDutyDays++; break;
             case DiscipleActivityKind.Mission: stats.missionDays++; break;
             case DiscipleActivityKind.Recovery: stats.recoveryDays++; break;
+            case DiscipleActivityKind.ThreatResponse: stats.threatResponseDays++; break;
             default: stats.actualFreeDays++; break;
         }
         stats.naqiGain += Mathf.Max(0f, result.naqiGain);
@@ -532,7 +526,8 @@ public static class GrowthFeedbackRules
         plannedTrainingDays = source.plannedTrainingDays, plannedSectDutyDays = source.plannedSectDutyDays,
         plannedFreeDays = source.plannedFreeDays, actualTrainingDays = source.actualTrainingDays,
         actualSectDutyDays = source.actualSectDutyDays, actualFreeDays = source.actualFreeDays,
-        missionDays = source.missionDays, recoveryDays = source.recoveryDays, naqiGain = source.naqiGain,
+        missionDays = source.missionDays, recoveryDays = source.recoveryDays,
+        threatResponseDays = source.threatResponseDays, naqiGain = source.naqiGain,
         auraControlGain = source.auraControlGain, techniqueProgressGain = source.techniqueProgressGain,
         maxFatigue = source.maxFatigue, realmLayerStart = source.realmLayerStart, realmLayerEnd = source.realmLayerEnd,
         naqiProgressStart = source.naqiProgressStart, naqiProgressEnd = source.naqiProgressEnd,

@@ -268,7 +268,8 @@ namespace Cultivation4X.WorldMap
                     result.Add(new WorldMapPresentationMarker
                     {
                         id = zone.zoneId,
-                        label = "灵植区·" + SectFunctionalZoneRules.StageName(zone.stage),
+                        label = (SectFunctionalZoneCatalog.Get(zone.definitionId)?.displayName ?? "未知功能区") +
+                            "·" + SectFunctionalZoneRules.StageName(zone),
                         kind = zone.stage == FunctionalZoneStage.Operational
                             ? WorldMapMarkerKind.HerbZoneOperational
                             : zone.stage == FunctionalZoneStage.Developing

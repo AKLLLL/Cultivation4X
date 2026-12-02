@@ -574,7 +574,8 @@ namespace Cultivation4X.WorldMap
         {
             Vector2 center = HexCenter(cell.coord);
             Vector2[] geometryCorners = HexGeometry.GetCorners(center);
-            float top = StrategicSurfaceHeight(cell);
+            bool flat = map.generationSettings?.UsesFlatTerrain == true;
+            float top = flat ? 0f : StrategicSurfaceHeight(cell);
             Color32? color = colorFor != null ? colorFor(cell) : (Color32?)null;
             int centerIndex = vertices.Count;
             vertices.Add(new Vector3(center.x, top, center.y));
@@ -593,6 +594,7 @@ namespace Cultivation4X.WorldMap
                 triangles.Add(cornerStart + corner);
             }
 
+            if (flat) return;
             for (int edge = 0; edge < 6; edge++)
             {
                 int neighbor = map.GetIndex(map.GetNeighbor(cell.coord, edge));

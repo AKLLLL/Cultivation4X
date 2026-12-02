@@ -23,8 +23,8 @@ public class ExternalThreatDefinition
     public string description;
     public string enemyType;
     public string targetVillageId;
-    public int triggerRelation = 20;
-    public int activationDelayDays = 5;
+    public int triggerRelation = 50;
+    public int activationDelayDays = 7;
     public int threatPower = 150;
     public int raidIntervalDays = 5;
     public int raidLaborLoss = 10;
@@ -53,6 +53,7 @@ public class ThreatResolutionRecord
 [Serializable]
 public class ActiveThreatState
 {
+    public MountainThreatState mountain;
     public string threatId;
     public ExternalThreatStatus status;
     public int scheduledDay = -1;
@@ -61,6 +62,7 @@ public class ActiveThreatState
     public int intelligence;
     public int raidCount;
     public bool discoveryNotificationEnqueued;
+    public int responseDay = -1;
     public CombatPlanType selectedPlan;
     public List<string> selectedCharacterIds = new List<string>();
     public ThreatResolutionRecord resolution;

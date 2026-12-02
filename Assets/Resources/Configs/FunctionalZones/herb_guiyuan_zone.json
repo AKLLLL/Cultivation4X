@@ -1,0 +1,23 @@
+{
+  "id": "herb_guiyuan_zone",
+  "displayName": "归元青芽药圃",
+  "type": "HerbCultivation",
+  "plannedWork": 10,
+  "developingWork": 12,
+  "harvestWork": 6,
+  "plannedEffectId": "open_herb_land",
+  "developingEffectId": "plant_herbs",
+  "careEffectId": "care_herbs",
+  "harvestEffectId": "harvest_herbs",
+  "outputItemId": "herb_002",
+  "outputCount": 1,
+  "suitability": {
+    "favorableBiomes": ["TemperateForest", "Rainforest", "Wetland"],
+    "harshBiomes": ["Desert", "Tundra", "Snowfield", "Alpine"],
+    "dryMoistureBelow": 0.25,
+    "favorableMoistureAtLeast": 0.55,
+    "harshMultiplier": 0.8,
+    "normalMultiplier": 1,
+    "favorableMultiplier": 1.2
+  }
+}

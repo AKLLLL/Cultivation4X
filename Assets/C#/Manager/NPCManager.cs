@@ -137,21 +137,15 @@ public class NPCManager : MonoBehaviour
     //开始任务
     public void StartMission(NPCData npc, Mission mission)
     {
-        NPCRuntime runtime = GetRuntime(npc);
-
-
-        if (runtime == null)
-            return;
-
-
-        runtime.SetState(NPCState.Busy);
-
-        runtime.CurrentMission = mission;
+        StartMission(GetRuntime(npc), mission);
     }
 
     public void StartMission(NPCRuntime runtime, Mission mission)
     {
-        if (runtime == null || !runtime.CanDispatch()) return;
+        int day = TimeManager.Instance?.SettlementDay ?? 1;
+        // 上层已按命令来源检查首个工作日。登记时只复验现场，不能让D日快照阻挡日末的D+1任务。
+        if (runtime == null || !ActionOccupancyRules.Query(runtime, day,
+                ActionOccupancyRules.Capture(runtime, day)).CanDispatch) return;
         runtime.SetState(NPCState.Busy);
         runtime.CurrentMission = mission;
     }
@@ -184,6 +178,40 @@ public class NPCManager : MonoBehaviour
             ExperienceImportance.Major, "permanent_trauma", "遭受永久创伤", traitId);
         Mission mission = npc.CurrentMission;
         if (mission != null) mission.FailMission(false);
+    }
+
+    /// <summary>普通伤病可缩短的休养天数。当天仍须保留一个休养日。</summary>
+    public bool PreviewRecoveryReduction(NPCRuntime npc, int amount, out int actualDays, out string reason)
+    {
+        actualDays = 0;
+        if (npc?.Character == null || string.IsNullOrWhiteSpace(npc.CharacterId) ||
+            !ReferenceEquals(GetRuntime(npc.CharacterId), npc))
+        { reason = "请选择本宗弟子"; return false; }
+        if (!npc.Character.IsAlive)
+        { reason = "已故弟子无法疗伤"; return false; }
+        if (npc.Health != HealthState.LightInjury && npc.Health != HealthState.HeavyInjury &&
+            npc.Health != HealthState.SeriousInjury)
+        { reason = npc.Health == HealthState.PermanentTrauma ? "此物无法治疗永久创伤" : "当前没有可治疗的伤势"; return false; }
+        if (npc.CurrentMission != null)
+        { reason = "任务中的弟子不能使用疗伤物品"; return false; }
+        if (npc.State != NPCState.Injured || npc.StateRemainDays <= 0)
+        { reason = "弟子当前没有在休养"; return false; }
+        if (amount <= 0)
+        { reason = "疗伤天数无效"; return false; }
+        if (npc.StateRemainDays == 1)
+        { reason = "至少需要保留当天一个休养日"; return false; }
+        actualDays = Math.Min(amount, npc.StateRemainDays - 1);
+        reason = null;
+        return true;
+    }
+
+    /// <summary>只缩短既有计时，不恢复健康、不清任务、不触发事件或保存。</summary>
+    public int ApplyRecoveryReduction(NPCRuntime npc, int amount)
+    {
+        if (!PreviewRecoveryReduction(npc, amount, out int actualDays, out _)) return 0;
+        npc.StateRemainDays -= actualDays;
+        npc.Character.stateRemainDays = npc.StateRemainDays;
+        return actualDays;
     }
 
     //恢复空闲状态
@@ -319,6 +347,9 @@ public class NPCManager : MonoBehaviour
         }
 
         npc.Character.health = HealthState.Dead;
+        SectFunctionalZoneRules.CancelTransplantsFor(WorldMapSession.Progress, npc.CharacterId);
+        NingluTrainingRules.Release(npc.Character, "弟子已故");
+        VillageEconomyRules.OnVillagerDeath(PlayerManager.Instance?.playerData?.founding, this, npc.Character);
         if (currentMission != null) currentMission.FailMission(false);
         MissionManager.Instance?.CancelAwaitingMissionsForCharacter(npc.CharacterId);
         npc.Character.activityState = NPCState.Idle;
@@ -377,7 +408,9 @@ public class NPCManager : MonoBehaviour
     /// <summary>
     /// 每天推进并返回实际执行证据。旧入口继续保留，但午夜结算应消费本结果。
     /// </summary>
-    public List<DiscipleDayExecutionResult> ProcessDayWithResults()
+    public List<DiscipleDayExecutionResult> ProcessDayWithResults() => ProcessDayWithResults(CurrentDay);
+
+    public List<DiscipleDayExecutionResult> ProcessDayWithResults(int day)
     {
         List<DiscipleDayExecutionResult> results = new List<DiscipleDayExecutionResult>();
         bool worldChanged = false;
@@ -386,13 +419,13 @@ public class NPCManager : MonoBehaviour
         foreach (var npc in runtimes.Where(item => item?.Character != null)
                      .OrderBy(item => item.CharacterId, StringComparer.Ordinal))
         {
+            ActionOccupancyResult occupation = ActionOccupancyRules.Query(npc, day);
             DailyCultivationSimulator.StartDay(npc);
             DiscipleMentalStateRules.RestoreDaily(npc);
             bool wasInjured = npc.State == NPCState.Injured;
             npc.OnDayPassed();
             if (wasInjured && npc.State == NPCState.Idle) Recover(npc);
             if (!npc.Character.IsAlive) continue;
-            int day = CurrentDay;
             MonthlyActivityType activity;
             string lockedActionId;
             if (TimeManager.Instance == null ||
@@ -408,8 +441,21 @@ public class NPCManager : MonoBehaviour
                 actualActivity = DiscipleCurrentStateBuilder.ActivityKind(activity),
                 executed = false
             };
-            Mission activeMission = npc.CurrentMission;
-            if (activeMission != null && (activeMission.State == MissionState.Active || activeMission.State == MissionState.WaitingNode))
+            if (npc.Character.ningluTrainingDay == day &&
+                (occupation.OccupiesDay || activity != MonthlyActivityType.Training))
+                NingluTrainingRules.Release(npc.Character, occupation.Reason ?? "当日计划已改为其他活动");
+            if (occupation.Kind == ActionOccupancyKind.ThreatResponse)
+            {
+                execution.actualActivity = DiscipleActivityKind.ThreatResponse;
+                execution.actionId = "threat_response";
+                execution.actionDisplayName = "应战";
+                execution.executed = !occupation.ResponseUnavailableAtDayStart;
+                execution.failureReason = occupation.ResponseUnavailableAtDayStart ? "当天用于伤病恢复，无法应战" : null;
+                results.Add(execution);
+                continue;
+            }
+            Mission activeMission = occupation.Mission;
+            if (occupation.Kind == ActionOccupancyKind.Mission)
             {
                 execution.actualActivity = DiscipleActivityKind.Mission;
                 execution.actionId = activeMission.Data?.id;
@@ -418,12 +464,12 @@ public class NPCManager : MonoBehaviour
                 results.Add(execution);
                 continue;
             }
-            if (wasInjured || npc.State != NPCState.Idle || npc.Character.health != HealthState.Healthy)
+            if (occupation.OccupiesDay)
             {
                 execution.actualActivity = DiscipleActivityKind.Recovery;
                 execution.actionId = "recovery";
                 execution.actionDisplayName = "休养";
-                execution.failureReason = npc.Character.health == HealthState.PermanentTrauma ? "永久创伤" : "伤病休养";
+                execution.failureReason = occupation.Reason;
                 results.Add(execution);
                 continue;
             }
@@ -518,6 +564,17 @@ public class NPCManager : MonoBehaviour
             npcById[state.characterId] = runtime;
             runtimes.Add(runtime);
         }
+        OnRosterChanged?.Invoke();
+    }
+
+    internal void AddAwakenedVillagers(IReadOnlyList<CharacterState> villagers)
+    {
+        foreach (CharacterState villager in villagers)
+            AddGeneratedRuntime(villager);
+    }
+
+    internal void NotifyVillageRosterChanged()
+    {
         OnRosterChanged?.Invoke();
     }
 

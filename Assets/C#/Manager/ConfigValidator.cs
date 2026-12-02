@@ -13,8 +13,10 @@ public static class ConfigValidator
         ValidateItems();
         ValidateResources();
         ValidateMissions();
+        ValidateResourceEffectReferences();
         ValidateWorldTime();
         ValidateDiscipleActions();
+        ValidateFunctionalZones();
         ValidateTechniques();
         ValidateFounding();
         ValidateExternalThreats();
@@ -77,6 +79,8 @@ public static class ConfigValidator
                     Debug.LogError($"物品 ID 重复: {item.itemId}");
                 else if (item.maxStack <= 0)
                     Debug.LogError($"物品堆叠上限无效: {item.itemId}");
+                if (item?.use != null && !item.use.IsValid())
+                    Debug.LogError($"物品使用定义无效: {item.itemId}");
             }
             catch (Exception exception) { Debug.LogError($"物品配置解析失败 {file.name}: {exception.Message}"); }
         }
@@ -100,13 +104,139 @@ public static class ConfigValidator
                     Debug.LogError($"任务能力阈值无效: {mission.id}");
                 else if (mission.isFacilityAction != mission.requiresFacility)
                     Debug.LogError($"设施行动必须显式要求已开放功能: {mission.id}");
-                else if ((mission.isStoryAction || mission.missionType == MissionType.WorldEvent ||
+                else if (((mission.isStoryAction && !(mission.foundingAction == FoundingActionKind.None &&
+                           mission.inheritancePreparationReward > 0)) || mission.missionType == MissionType.WorldEvent ||
                           mission.threatMissionKind != ThreatMissionKind.None) &&
                          !mission.isMajorExperience)
                     Debug.LogError($"剧情或外部威胁任务必须标记重大经历: {mission.id}");
             }
             catch (Exception exception) { Debug.LogError($"任务配置解析失败 {file.name}: {exception.Message}"); }
         }
+    }
+
+    private static void ValidateResourceEffectReferences()
+    {
+        try { ValidateResourceEffectReferencesCore(); }
+        catch (Exception exception)
+        {
+            Debug.LogError($"资源效果引用校验无法完成: {exception.Message}");
+        }
+    }
+
+    private static void ValidateResourceEffectReferencesCore()
+    {
+        HashSet<string> itemIds = new HashSet<string>(Resources.LoadAll<TextAsset>("Configs/Items")
+            .Select(file => JsonConvert.DeserializeObject<ItemData>(file.text)?.itemId)
+            .Where(id => !string.IsNullOrWhiteSpace(id)), StringComparer.Ordinal);
+        List<MissionData> legacy = Resources.LoadAll<TextAsset>("Configs/Events")
+            .Select(file => JsonConvert.DeserializeObject<MissionData>(file.text)).ToList();
+        HashSet<string> legacyIds = new HashSet<string>(legacy.Where(data => data != null)
+            .Select(data => data.id), StringComparer.Ordinal);
+        List<MissionData> missions = Resources.LoadAll<TextAsset>("Configs/Missions")
+            .Select(file => JsonConvert.DeserializeObject<MissionData>(file.text)).ToList();
+        foreach (string error in ProductionRecipeErrors(missions)) Debug.LogError(error);
+        foreach (MissionData mission in missions.Concat(legacy))
+            foreach (string error in MissionResourceErrors(mission, itemIds, legacyIds))
+                Debug.LogError(error);
+
+        List<EventDefinition> events = new List<EventDefinition>();
+        foreach (TextAsset file in Resources.LoadAll<TextAsset>("Configs/CharacterEvents"))
+            events.AddRange(file.text.TrimStart().StartsWith("[")
+                ? JsonConvert.DeserializeObject<List<EventDefinition>>(file.text) ?? new List<EventDefinition>()
+                : new List<EventDefinition> { JsonConvert.DeserializeObject<EventDefinition>(file.text) });
+        HashSet<string> eventIds = new HashSet<string>(events.Where(data => data != null).Select(data => data.id));
+        foreach (EventDefinition definition in events.Where(data => data != null))
+            foreach (EventOptionDefinition option in definition.options ?? new List<EventOptionDefinition>())
+                foreach (EventOutcomeDefinition outcome in option.outcomes ?? new List<EventOutcomeDefinition>())
+                    foreach (EventEffect effect in outcome.effects ?? new List<EventEffect>())
+                    {
+                        if (effect == null || !Enum.IsDefined(typeof(EventEffectType), effect.type))
+                            Debug.LogError($"事件效果类型无效: {definition.id}/{option.id}");
+                        else if ((effect.type == EventEffectType.AddItem || effect.type == EventEffectType.RemoveItem) &&
+                            (effect.amount <= 0 || !itemIds.Contains(effect.value)))
+                            Debug.LogError($"事件物品效果引用或数量无效: {definition.id}/{option.id}/{effect.value}");
+                        else if (effect.type == EventEffectType.ScheduleEvent && !eventIds.Contains(effect.value))
+                            Debug.LogError($"后续事件引用不存在: {definition.id}/{effect.value}");
+                    }
+    }
+
+    private static List<string> ProductionRecipeErrors(IEnumerable<MissionData> missions)
+    {
+        List<string> errors = new List<string>();
+        Dictionary<string, MissionData> definitions = new Dictionary<string, MissionData>(StringComparer.Ordinal);
+        foreach (MissionData mission in missions ?? Enumerable.Empty<MissionData>())
+            if (!string.IsNullOrWhiteSpace(mission?.id) && !definitions.ContainsKey(mission.id))
+                definitions.Add(mission.id, mission);
+        foreach (MissionData recipe in definitions.Values)
+        {
+            if (string.IsNullOrWhiteSpace(recipe.replacesRecipeId)) continue;
+            if (recipe.id == recipe.replacesRecipeId)
+            { errors.Add($"配方不能替代自身: {recipe.id}"); continue; }
+            if (!definitions.TryGetValue(recipe.replacesRecipeId, out MissionData replaced))
+            { errors.Add($"被替代配方不存在: {recipe.id}/{recipe.replacesRecipeId}"); continue; }
+            if (!ProductionCatalog.IsRecipe(recipe) || !ProductionCatalog.IsRecipe(replaced) ||
+                recipe.requiredFacility != replaced.requiredFacility)
+                errors.Add($"配方替代必须属于同一生产设施: {recipe.id}/{replaced.id}");
+            HashSet<string> outputs = new HashSet<string>((recipe.itemRewards ?? new List<ItemReward>())
+                .Where(item => item != null).Select(item => item.itemId), StringComparer.Ordinal);
+            if (!outputs.SetEquals((replaced.itemRewards ?? new List<ItemReward>())
+                    .Where(item => item != null).Select(item => item.itemId)))
+                errors.Add($"配方替代产物用途不一致: {recipe.id}/{replaced.id}");
+            HashSet<string> visited = new HashSet<string>(StringComparer.Ordinal) { recipe.id };
+            MissionData current = recipe;
+            while (!string.IsNullOrWhiteSpace(current.replacesRecipeId) &&
+                definitions.TryGetValue(current.replacesRecipeId, out current))
+                if (!visited.Add(current.id))
+                { errors.Add($"配方替代存在循环: {recipe.id}"); break; }
+        }
+        return errors;
+    }
+
+    private static List<string> MissionResourceErrors(MissionData mission,
+        HashSet<string> itemIds, HashSet<string> legacyEventIds)
+    {
+        List<string> errors = new List<string>();
+        if (mission == null) { errors.Add("任务配置为空"); return errors; }
+        if (mission.inheritancePreparationReward < 0)
+            errors.Add($"任务传承整理奖励不能为负数: {mission.id}");
+        foreach (List<ItemReward> batch in new[] { mission.itemCosts, mission.itemRewards })
+        {
+            Dictionary<string, long> totals = new Dictionary<string, long>();
+            foreach (ItemReward item in batch ?? new List<ItemReward>())
+            {
+                if (item == null || item.count <= 0 || !itemIds.Contains(item.itemId))
+                { errors.Add($"任务物品引用或数量无效: {mission.id}/{item?.itemId}"); continue; }
+                totals.TryGetValue(item.itemId, out long current);
+                totals[item.itemId] = current + item.count;
+                if (totals[item.itemId] > int.MaxValue)
+                    errors.Add($"任务物品数量合计溢出: {mission.id}/{item.itemId}");
+            }
+        }
+        foreach (MissionNodeData node in mission.nodes ?? new List<MissionNodeData>())
+            foreach (MissionOptionData option in node?.options ?? new List<MissionOptionData>())
+                foreach (MissionEffectData effect in option?.effects ?? new List<MissionEffectData>())
+                {
+                    if (effect == null) { errors.Add($"任务节点效果为空: {mission.id}"); continue; }
+                    switch (effect.type)
+                    {
+                        case "None": break;
+                        case "AddItem":
+                        case "RemoveItem":
+                            if (effect.count <= 0 || !itemIds.Contains(effect.itemId))
+                                errors.Add($"任务节点物品引用或数量无效: {mission.id}/{effect.itemId}");
+                            break;
+                        case "Delay": break; // 既有节点使用有符号工期变化；0表示不改变工期。
+                        case "Injury":
+                            if (effect.value <= 0) errors.Add($"任务节点天数无效: {mission.id}");
+                            break;
+                        case "TriggerEvent":
+                            if (!legacyEventIds.Contains(effect.eventId))
+                                errors.Add($"任务节点事件引用不存在: {mission.id}/{effect.eventId}");
+                            break;
+                        default: errors.Add($"任务节点效果不支持: {mission.id}/{effect.type}"); break;
+                    }
+                }
+        return errors;
     }
 
     private static void ValidateFounding()
@@ -120,6 +250,8 @@ public static class ConfigValidator
             { Debug.LogError("立宗配置必须包含三种传承"); return; }
             if (catalog.surnames == null || catalog.givenNames == null || catalog.surnames.Count * catalog.givenNames.Count < 10)
                 Debug.LogError("立宗候选姓名组合不足10个");
+            if (catalog.features?.Count(feature => feature?.id == FoundingRules.HerbApprenticeFeature) != 1)
+                Debug.LogError("立宗配置须包含一个药童出身定义");
 
             HashSet<string> missionIds = new HashSet<string>();
             foreach (TextAsset file in Resources.LoadAll<TextAsset>("Configs/Missions"))
@@ -158,6 +290,7 @@ public static class ConfigValidator
         {
             SectDutyEffectIds.OpenHerbLand,
             SectDutyEffectIds.PlantHerbs,
+            SectDutyEffectIds.TransplantNinglu,
             SectDutyEffectIds.CareHerbs,
             SectDutyEffectIds.HarvestHerbs,
             SectDutyEffectIds.GeneralMaintenance
@@ -169,17 +302,46 @@ public static class ConfigValidator
                 !supported.Contains(action.sectDutyEffectId)) ||
             duties.GroupBy(action => action.sectDutyEffectId).Any(group => group.Count() != 1))
             Debug.LogError("宗务行为配置必须完整且每种效果只有一个定义");
-        if (Resources.Load<TextAsset>("Configs/Items/" + SectFunctionalZoneRules.HerbItemId) == null &&
-            !Resources.LoadAll<TextAsset>("Configs/Items").Any(file =>
+    }
+
+    private static void ValidateFunctionalZones()
+    {
+        try
+        {
+            HashSet<string> ids = new HashSet<string>(StringComparer.Ordinal);
+            HashSet<string> items = new HashSet<string>(Resources.LoadAll<TextAsset>("Configs/Items")
+                .Select(file => JsonConvert.DeserializeObject<ItemData>(file.text)?.itemId)
+                .Where(id => !string.IsNullOrWhiteSpace(id)), StringComparer.Ordinal);
+            HashSet<string> effects = new HashSet<string>(DiscipleAIConfigLoader.Load().Actions
+                .Where(action => action?.executionKind == ActionExecutionKind.SectDuty)
+                .Select(action => action.sectDutyEffectId), StringComparer.Ordinal);
+            foreach (TextAsset file in Resources.LoadAll<TextAsset>(SectFunctionalZoneCatalog.ResourcePath))
             {
-                try
-                {
-                    ItemData item = JsonConvert.DeserializeObject<ItemData>(file.text);
-                    return item?.itemId == SectFunctionalZoneRules.HerbItemId;
-                }
-                catch (Exception) { return false; }
-            }))
-            Debug.LogError($"灵植区产物配置不存在: {SectFunctionalZoneRules.HerbItemId}");
+                SectFunctionalZoneDefinition definition = JsonConvert.DeserializeObject<SectFunctionalZoneDefinition>(file.text);
+                if (definition == null) { Debug.LogError($"功能区定义为空: {file.name}"); continue; }
+                if (!definition.IsValid(out string reason))
+                    Debug.LogError($"功能区定义无效: {file.name}/{reason}");
+                if (!ids.Add(definition.id ?? string.Empty)) Debug.LogError($"功能区定义ID重复: {definition.id}");
+                foreach (string error in FunctionalZoneReferenceErrors(definition, items, effects)) Debug.LogError(error);
+            }
+            if (!ids.Contains(SectFunctionalZoneCatalog.DefaultDefinitionId)) Debug.LogError("缺少默认青灵草功能区定义");
+            if (!ids.Contains(SectFunctionalZoneRules.NingluZoneId)) Debug.LogError("缺少开局凝露草药圃定义");
+        }
+        catch (Exception exception) { Debug.LogError($"功能区定义校验失败: {exception.Message}"); }
+    }
+
+    private static List<string> FunctionalZoneReferenceErrors(SectFunctionalZoneDefinition definition,
+        HashSet<string> itemIds, HashSet<string> effectIds)
+    {
+        List<string> errors = new List<string>();
+        if (definition == null) { errors.Add("功能区定义为空"); return errors; }
+        if (!itemIds.Contains(definition.outputItemId)) errors.Add($"功能区产物不存在: {definition.id}/{definition.outputItemId}");
+        if (definition.id == SectFunctionalZoneRules.NingluZoneId && definition.outputItemId != NingluStock.ItemId)
+            errors.Add("凝露草药圃的产物必须与开局用药一致");
+        foreach (string effect in new[] { definition.plannedEffectId, definition.developingEffectId,
+                     definition.careEffectId, definition.harvestEffectId })
+            if (!effectIds.Contains(effect)) errors.Add($"功能区宗务行为不存在: {definition.id}/{effect}");
+        return errors;
     }
 
     private static void ValidateTechniques()

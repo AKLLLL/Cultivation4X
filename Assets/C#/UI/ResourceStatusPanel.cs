@@ -127,10 +127,10 @@ public sealed class ResourceStatusPanel : MonoBehaviour
         int target = ResourceStatusService.NextSettlementEveDay(time.CurrentDay);
         if (target <= time.CurrentDay) { SetFeedback("没有更晚的结算日前一天可跳转。"); return; }
         int requested = target - time.CurrentDay;
-        int advanced = time.AdvanceDaysForTesting(requested);
+        int advanced = time.AdvanceDays(requested);
         SetFeedback(advanced == requested
             ? $"已通过真实结算链推进至第 {time.CurrentDay} 天。"
-            : $"推进在第 {time.CurrentDay} 天停止，请先处理事件或结算阻塞。");
+            : $"推进在第 {time.CurrentDay} 天停止：{time.PauseReasonText() ?? "请先关闭结算窗口"}。处理后选择速度继续。");
     }
 
     private void SetFeedback(string text)

@@ -104,6 +104,9 @@ public class ResourceEcologyTests
     [Test]
     public void MonthUpdate_RecordsLossWhenWarehouseHasNoSlotForNewItemType()
     {
+        ItemDatabase.Instance = new GameObject("CapacityTestItems").AddComponent<ItemDatabase>();
+        InventoryTestCatalog.Register(ItemDatabase.Instance,
+            Enumerable.Range(0, 10).Select(index => "occupied_" + index).ToArray());
         WarehouseManager warehouse = AddWarehouse();
         warehouse.warehouseData.items = Enumerable.Range(0, 10)
             .Select(index => new ItemStack { itemId = "occupied_" + index, count = 1 }).ToList();

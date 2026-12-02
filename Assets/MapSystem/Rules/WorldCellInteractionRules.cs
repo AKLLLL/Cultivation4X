@@ -12,7 +12,9 @@ namespace Cultivation4X.WorldMap
         Explore = 1,
         PlanHerbZone = 2,
         CancelFunctionalZone = 3,
-        ConfirmCancelFunctionalZone = 4
+        ConfirmCancelFunctionalZone = 4,
+        ArrangeTransplant = 5,
+        OpenMonthlyPlan = 6
     }
 
     /// <summary>普通格子的交互选项（不依赖 WorldLocation）。</summary>
@@ -22,6 +24,8 @@ namespace Cultivation4X.WorldMap
         public CellInteractionOptionType optionType;
         public string displayName;
         public bool available;
+        public string definitionId;
+        public string actorId;
     }
 
     /// <summary>
@@ -52,6 +56,16 @@ namespace Cultivation4X.WorldMap
             SectFunctionalZoneState zone = SectFunctionalZoneRules.GetZone(progress, cellIndex);
             if (zone != null)
             {
+                if (SectFunctionalZoneRules.IsPendingTransplant(zone))
+                {
+                    options.Add(new CellInteractionOption
+                    {
+                        id = "transplant_monthly_plan",
+                        optionType = CellInteractionOptionType.OpenMonthlyPlan,
+                        displayName = "打开月计划 · 为药童安排宗务",
+                        available = true
+                    });
+                }
                 options.Add(new CellInteractionOption
                 {
                     id = "cancel_" + zone.zoneId,
@@ -60,19 +74,47 @@ namespace Cultivation4X.WorldMap
                         : CellInteractionOptionType.CancelFunctionalZone,
                     displayName = confirmZoneCancellation
                         ? "确认撤销（全部进度将永久清空）"
-                        : "撤销功能区规划",
+                        : SectFunctionalZoneRules.IsPendingTransplant(zone) ? "取消留种（凝露草留在仓库）" : "撤销功能区规划",
                     available = true
                 });
             }
-            else if (SectFunctionalZoneRules.CanPlan(map, progress, cellIndex, out _))
+            else if (SectFunctionalZoneRules.CanUsePlot(map, progress, cellIndex, out _))
             {
-                options.Add(new CellInteractionOption
+                bool laborClearing = map.generationSettings?.IsSectOpening == true;
+                foreach (SectFunctionalZoneDefinition definition in SectFunctionalZoneCatalog.All)
                 {
-                    id = "plan_herb_zone",
-                    optionType = CellInteractionOptionType.PlanHerbZone,
-                    displayName = "规划为灵植区",
-                    available = true
-                });
+                    if (definition.id == SectFunctionalZoneRules.NingluZoneId)
+                    {
+                        var actor = SectFunctionalZoneRules.FindApprentice();
+                        string actorId = actor?.CharacterId;
+                        bool available = SectFunctionalZoneRules.CanArrangeTransplant(map, progress,
+                            cellIndex, actorId, out string reason);
+                        string detail = available
+                            ? $"{actor.Character.displayName}留种（{SectFunctionalZoneRules.NextDutyLabel(actorId, laborClearing)}）"
+                            : reason;
+                        options.Add(new CellInteractionOption
+                        {
+                            id = "transplant_" + (actorId ?? definition.id),
+                            optionType = CellInteractionOptionType.ArrangeTransplant,
+                            definitionId = definition.id,
+                            actorId = actorId,
+                            displayName = $"{definition.displayName}\n{detail}",
+                            available = available
+                        });
+                        continue;
+                    }
+                    bool canPlan = SectFunctionalZoneRules.CanPlan(map, progress, cellIndex, definition.id, out string planReason);
+                    if (!canPlan && !laborClearing) continue;
+                    options.Add(new CellInteractionOption
+                    {
+                        id = "plan_" + definition.id,
+                        optionType = CellInteractionOptionType.PlanHerbZone,
+                        definitionId = definition.id,
+                        displayName = !canPlan ? $"{definition.displayName}\n{planReason}" :
+                            (laborClearing ? "开垦" : "规划为") + definition.displayName,
+                        available = canPlan
+                    });
+                }
             }
             return options;
         }

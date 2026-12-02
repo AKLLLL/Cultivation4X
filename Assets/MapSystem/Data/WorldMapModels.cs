@@ -204,14 +204,31 @@ namespace Cultivation4X.WorldMap
         public int seed = 48621;
         public int generationVersion = WorldMapGenerationVersion.Current;
         public TerrainGenerationParameters terrain = new TerrainGenerationParameters();
+        public bool singleMountain;
+        public bool sectOpening;
+        internal bool IsSectOpening => sectOpening && !singleMountain;
+        // 宗门与村寨各自走开局规则；两者共享同一平面地形和拾取。
+        internal bool UsesFlatTerrain => sectOpening || singleMountain;
         public ClimateGenerationParameters climate = new ClimateGenerationParameters();
         public RiverGenerationParameters rivers = new RiverGenerationParameters();
         public SpiritVeinGenerationParameters spiritVeins = new SpiritVeinGenerationParameters();
+
+        internal static MapGenerationSettings ForSectOpening(int seed)
+        {
+            return new MapGenerationSettings { width = 20, height = 16, seed = seed, sectOpening = true };
+        }
+
+        internal static MapGenerationSettings ForSingleMountain(int seed)
+        {
+            return new MapGenerationSettings { width = 20, height = 16, seed = seed, singleMountain = true };
+        }
 
         public MapGenerationSettings Clone() => new MapGenerationSettings
         {
             width = width,
             height = height,
+            singleMountain = singleMountain,
+            sectOpening = sectOpening,
             seed = seed,
             generationVersion = generationVersion,
             terrain = terrain?.Clone(),

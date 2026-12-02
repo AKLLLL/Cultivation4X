@@ -79,7 +79,6 @@ public class DiscipleDailySchedule
 
     public string ActivityAt(float hour)
     {
-        if (hour < 6f || hour >= 20f) return "休息";
         DailyScheduleSegment segment = segments?.FirstOrDefault(item => item != null && item.Contains(hour));
         return string.IsNullOrWhiteSpace(segment?.label) ? "自由活动" : segment.label;
     }
@@ -102,10 +101,10 @@ public class DailyScheduleState
 [Serializable]
 public class WorldTimeSaveData
 {
-    public float currentHour = 6f;
+    public float dayProgress;
     public float selectedSpeed = 1f;
-    public bool dayPrepared;
-    public DailyScheduleState dailySchedule;
+    // 对应 currentDay + 1，已发生但尚未计入日报的库存净变化。
+    public List<ItemDayChange> pendingItemChanges = new List<ItemDayChange>();
 }
 
 [Serializable]
@@ -114,11 +113,7 @@ public class WorldTimeConfig
     public float secondsPerDay = 30f;
     [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
     public List<float> speedMultipliers = new List<float> { 1f, 2f, 4f };
-    public float dayStartHour = 6f;
-    public float dayEndingHour = 20f;
-
-    public bool IsValid() => secondsPerDay > 0f && dayStartHour >= 0f &&
-        dayEndingHour > dayStartHour && dayEndingHour < 24f &&
+    public bool IsValid() => secondsPerDay > 0f && !float.IsInfinity(secondsPerDay) &&
         speedMultipliers != null && speedMultipliers.Count == 3 &&
         speedMultipliers.SequenceEqual(new[] { 1f, 2f, 4f });
 }

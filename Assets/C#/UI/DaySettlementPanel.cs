@@ -86,7 +86,6 @@ public class DaySettlementPanel : MonoBehaviour
         Refresh();
         if (UIManager.Instance != null) UIManager.Instance.OpenPanel(modalRoot.gameObject, CloseInternal);
         else modalRoot.gameObject.SetActive(true);
-        TimeManager.Instance?.PauseByPlayer();
         TimeManager.Instance?.SetSettlementOpen(true);
     }
 
@@ -148,11 +147,14 @@ public class DaySettlementPanel : MonoBehaviour
         {
             StringBuilder text = new StringBuilder();
             text.Append($"{item.displayName}：当前灵气 {item.currentAura:0.0}");
-            if (item.naqiProgressChange != 0f) text.Append($"，纳气 +{item.naqiProgressChange:0.00}%");
+            float naqi = item.cultivationResult?.naqiGain ?? item.naqiProgressChange;
+            if (naqi != 0f) text.Append($"，纳气 {naqi:+0.00;-0.00;0.00}%");
             if (item.techniqueUnderstandingChange != 0f) text.Append($"，功法理解 +{item.techniqueUnderstandingChange:0.00}%");
             if (item.auraControlChange != 0f) text.Append($"，控制 +{item.auraControlChange:0.00}");
             if (item.realmLayerAfter != item.realmLayerBefore) text.Append($"，进入练气{item.realmLayerAfter}层");
             if (item.cultivationResult != null) text.Append($"，{item.cultivationResult.selectedActionName}（{item.cultivationResult.outcome}）");
+            if (item.cultivationResult?.ningluBonus > 0f)
+                text.Append($"，服用凝露草 1 株，额外纳气 +{item.cultivationResult.ningluBonus:0.00}%");
             text.Append($"，{HealthName(item.healthBefore)} → {HealthName(item.healthAfter)}");
             if (item.realmBefore != item.realmAfter)
                 text.Append($"，境界 {RealmName(item.realmBefore)} → {RealmName(item.realmAfter)}");

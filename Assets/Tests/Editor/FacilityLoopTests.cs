@@ -16,6 +16,7 @@ public class FacilityLoopTests
         WarehouseManager.Instance = null;
         MissionManager.Instance = null;
         NPCManager.Instance = null;
+        ItemDatabase.Instance = null;
     }
 
     [TearDown]
@@ -27,6 +28,7 @@ public class FacilityLoopTests
         WarehouseManager.Instance = null;
         MissionManager.Instance = null;
         NPCManager.Instance = null;
+        ItemDatabase.Instance = null;
     }
 
     [Test]
@@ -86,6 +88,9 @@ public class FacilityLoopTests
     [Test]
     public void Warehouse_NewKindsRespectFacilitySlots()
     {
+        ItemDatabase.Instance = Add<ItemDatabase>("Items");
+        InventoryTestCatalog.Register(ItemDatabase.Instance,
+            Enumerable.Range(0, 9).Select(index => "test_" + index).Concat(new[] { "overflow" }).ToArray());
         Add<PlayerManager>("Player");
         WarehouseManager warehouse = Add<WarehouseManager>("Warehouse");
         WarehouseManager.Instance = warehouse;
@@ -122,7 +127,7 @@ public class FacilityLoopTests
 
         Assert.AreEqual(10, warehouse.GetCapacity());
         Assert.AreEqual(1, warehouse.GetUsedSlotCount());
-        Assert.IsTrue(warehouse.CanAddItem("new_kind", 1));
+        Assert.IsTrue(warehouse.CanAddItem("healing_pill_001", 1));
     }
 
     [Test]
@@ -156,12 +161,20 @@ public class FacilityLoopTests
     }
 
     [Test]
-    public void FacilityActions_UseFixedDurationAndOutput()
+    public void SecretRealmKeepsFixedRules_AlchemyUsesRecipeDurationAndOutput()
     {
         Assert.AreEqual(5, FacilityRules.SecretRealmDays);
         Assert.AreEqual(3, FacilityRules.SecretRealmMaterialReward);
-        Assert.AreEqual(3, FacilityRules.AlchemyDays);
-        Assert.AreEqual(1, FacilityRules.AlchemyPillReward);
+        MissionData recipe = new MissionData
+        {
+            isFacilityAction = true, requiresFacility = true, requiredFacility = FacilityType.AlchemyRoom,
+            needDays = 7, itemRewards = new List<ItemReward> { new ItemReward { itemId = "healing_pill_001", count = 2 } }
+        };
+        Assert.AreEqual(7, ActionAvailabilityRules.GetActualDuration(recipe));
+        Assert.AreEqual(2, ActionAvailabilityRules.GetActualItemRewards(recipe).Single().count);
+        recipe.requiredFacility = FacilityType.SecretRealm;
+        Assert.AreEqual(5, ActionAvailabilityRules.GetActualDuration(recipe));
+        Assert.AreEqual(3, ActionAvailabilityRules.GetActualItemRewards(recipe).Single().count);
     }
 
     [Test]
@@ -216,7 +229,7 @@ public class FacilityLoopTests
         manager.LoadMissionsFromJson();
         NPCRuntime npc = CreateRuntime(npcs, "node-actor", true);
 
-        const string missingItem = "node_cost_item";
+        const string missingItem = "healing_pill_001";
         MissionData data = new MissionData
         {
             id = "test_node_cost",

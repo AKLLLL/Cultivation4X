@@ -142,7 +142,12 @@ public class CharacterEventPanel : MonoBehaviour
         optionsContainer = CreateOptionsContainer(panel);
     }
 
-    private void OnResolved(EventHistoryRecord _) => RefreshInboxButton();
+    private void OnResolved(EventHistoryRecord _)
+    {
+        RefreshInboxButton();
+        if (inboxPanel != null && inboxPanel.gameObject.activeInHierarchy)
+            RefreshInboxContent();
+    }
 
     private void RefreshInboxButton()
     {
@@ -154,8 +159,24 @@ public class CharacterEventPanel : MonoBehaviour
     {
         if (EventManager.Instance == null) return;
         CloseManaged(panel.gameObject);
-        for (int i = inboxPanel.childCount - 1; i >= 0; i--) Destroy(inboxPanel.GetChild(i).gameObject);
+        RefreshInboxContent();
+        OpenManaged(inboxPanel.gameObject);
+        RefreshInboxButton();
+    }
+
+    private void RefreshInboxContent()
+    {
+        if (inboxPanel == null || EventManager.Instance == null) return;
+        for (int i = inboxPanel.childCount - 1; i >= 0; i--)
+        {
+            GameObject child = inboxPanel.GetChild(i).gameObject;
+            child.SetActive(false);
+            if (Application.isPlaying) Destroy(child);
+            else DestroyImmediate(child);
+        }
         RuntimeUIFactory.Text(inboxPanel, "事件收件箱", 30, 48);
+        if (EventManager.Instance.GetInbox().Count == 0)
+            RuntimeUIFactory.Text(inboxPanel, "暂无待处理事件", 20, 48);
         foreach (EventInboxEntry entry in EventManager.Instance.GetInbox())
         {
             EventInboxEntry captured = entry;
@@ -165,8 +186,6 @@ public class CharacterEventPanel : MonoBehaviour
             button.onClick.AddListener(() => EventManager.Instance.OpenInboxEntry(captured.entryId));
         }
         Button close = RuntimeUIFactory.Button(inboxPanel, "关闭"); close.onClick.AddListener(() => CloseManaged(inboxPanel.gameObject));
-        OpenManaged(inboxPanel.gameObject);
-        RefreshInboxButton();
     }
 
     public void OpenInbox()

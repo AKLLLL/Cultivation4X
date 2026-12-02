@@ -8,6 +8,7 @@ public static class SectDutyEffectIds
 {
     public const string OpenHerbLand = "open_herb_land";
     public const string PlantHerbs = "plant_herbs";
+    public const string TransplantNinglu = "transplant_ninglu";
     public const string CareHerbs = "care_herbs";
     public const string HarvestHerbs = "harvest_herbs";
     public const string GeneralMaintenance = "general_sect_maintenance";
@@ -15,6 +16,7 @@ public static class SectDutyEffectIds
 
 public sealed class SectDutyDecision
 {
+    internal NPCRuntime TransplantActor;
     public ActionDefinition Action;
     public ActionScoreResult Score;
     public SectFunctionalZoneState Zone;
@@ -48,11 +50,18 @@ public static class SectDutyResolver
                  .OrderBy(item => item.zoneId, StringComparer.Ordinal))
         {
             string effectId = RequiredEffect(zone);
+            if (string.IsNullOrWhiteSpace(effectId)) continue;
             ActionDefinition action = config.Actions.FirstOrDefault(item => item != null &&
                 item.executionKind == ActionExecutionKind.SectDuty && item.sectDutyEffectId == effectId);
             if (action == null || !WorldMapProgressRules.IsValidCell(map, zone.cellIndex)) continue;
+            if (effectId == SectDutyEffectIds.TransplantNinglu)
+            {
+                if (zone.pendingTransplantDiscipleId == npc.CharacterId && SectFunctionalZoneRules.IsFounderApprentice(npc))
+                    return new SectDutyDecision { Action = action, Zone = zone, Department = department, TransplantActor = npc };
+                continue;
+            }
             string displayName = SectFunctionalZoneRules.DisplayName(map, zone);
-            float suitability = SectFunctionalZoneRules.SuitabilityMultiplier(map.cells[zone.cellIndex]);
+            float suitability = SectFunctionalZoneRules.SuitabilityMultiplier(map.cells[zone.cellIndex], zone.definitionId);
             float bonus = 30f;
             if (department != null && zone.assignedDepartmentId == department.departmentId) bonus += 20f;
             ActionEvaluationContext context = new ActionEvaluationContext
@@ -97,17 +106,7 @@ public static class SectDutyResolver
 
     public static string RequiredEffect(SectFunctionalZoneState zone)
     {
-        if (zone == null) return null;
-        switch (zone.stage)
-        {
-            case FunctionalZoneStage.Planned: return SectDutyEffectIds.OpenHerbLand;
-            case FunctionalZoneStage.Developing: return SectDutyEffectIds.PlantHerbs;
-            case FunctionalZoneStage.Operational:
-                return zone.harvestProgress >= SectFunctionalZoneRules.HarvestReadyThreshold
-                    ? SectDutyEffectIds.HarvestHerbs
-                    : SectDutyEffectIds.CareHerbs;
-            default: return null;
-        }
+        return SectFunctionalZoneRules.RequiredEffect(zone);
     }
 }
 
@@ -126,6 +125,15 @@ public static class SectDutyExecutor
         };
         if (decision?.Action == null)
         { outcome.failureReason = "没有可执行的宗务行为"; return outcome; }
+        if (decision.Action.sectDutyEffectId == SectDutyEffectIds.TransplantNinglu)
+        {
+            outcome.executed = SectFunctionalZoneRules.TryCompleteTransplant(map, progress, decision.Zone,
+                decision.TransplantActor, out outcome.failureReason);
+            outcome.worldChanged = outcome.executed;
+            if (outcome.executed)
+                TimeManager.Instance?.RecordDayNotice($"{decision.TransplantActor.Character.displayName}将凝露草移栽成活，可由同门宗务照料");
+            return outcome;
+        }
         if (decision.Action.sectDutyEffectId == SectDutyEffectIds.GeneralMaintenance)
         {
             outcome.executed = true;
@@ -133,58 +141,27 @@ public static class SectDutyExecutor
             outcome.targetDisplayName = null;
             return outcome;
         }
-        SectFunctionalZoneState zone = decision.Zone;
-        if (zone == null || progress?.functionalZones?.Contains(zone) != true ||
-            !WorldMapProgressRules.IsValidCell(map, zone.cellIndex))
-        { outcome.failureReason = "目标功能区已经失效"; return outcome; }
-
-        float contribution = SectFunctionalZoneRules.SuitabilityMultiplier(map.cells[zone.cellIndex]);
-        switch (decision.Action.sectDutyEffectId)
+        if (!SectFunctionalZoneRules.TryPerformWork(map, progress, decision.Zone, decision.Action.sectDutyEffectId,
+                out SectFunctionalZoneWorkResult work, out string reason))
         {
-            case SectDutyEffectIds.OpenHerbLand:
-                if (zone.stage != FunctionalZoneStage.Planned)
-                { outcome.failureReason = "功能区已经不需要开垦"; return outcome; }
-                zone.phaseProgress += contribution;
-                if (zone.phaseProgress >= SectFunctionalZoneRules.PlannedThreshold)
-                {
-                    zone.stage = FunctionalZoneStage.Developing;
-                    zone.phaseProgress = 0f;
-                    TimeManager.Instance?.RecordDayNotice($"{outcome.targetDisplayName}已形成试种地");
-                }
-                break;
-            case SectDutyEffectIds.PlantHerbs:
-                if (zone.stage != FunctionalZoneStage.Developing)
-                { outcome.failureReason = "功能区当前不能试种"; return outcome; }
-                zone.phaseProgress += contribution;
-                if (zone.phaseProgress >= SectFunctionalZoneRules.DevelopingThreshold)
-                {
-                    zone.stage = FunctionalZoneStage.Operational;
-                    zone.phaseProgress = 0f;
-                    zone.harvestProgress = 0f;
-                    TimeManager.Instance?.RecordDayNotice($"{outcome.targetDisplayName}已演化为药圃");
-                }
-                break;
-            case SectDutyEffectIds.CareHerbs:
-                if (zone.stage != FunctionalZoneStage.Operational)
-                { outcome.failureReason = "功能区尚未形成药圃"; return outcome; }
-                zone.harvestProgress = Mathf.Min(SectFunctionalZoneRules.HarvestReadyThreshold,
-                    zone.harvestProgress + contribution);
-                break;
-            case SectDutyEffectIds.HarvestHerbs:
-                if (zone.stage != FunctionalZoneStage.Operational ||
-                    zone.harvestProgress < SectFunctionalZoneRules.HarvestReadyThreshold)
-                { outcome.failureReason = "灵草尚未成熟"; return outcome; }
-                zone.harvestProgress -= SectFunctionalZoneRules.HarvestReadyThreshold;
-                if (WarehouseManager.Instance == null ||
-                    !WarehouseManager.Instance.TryAddItem(SectFunctionalZoneRules.HerbItemId, 1))
-                    TimeManager.Instance?.RecordDayNotice($"{outcome.targetDisplayName}采收的青灵草因仓库容量不足而损失");
-                break;
-            default:
-                outcome.failureReason = "未知宗务效果";
-                return outcome;
+            outcome.failureReason = reason;
+            return outcome;
+        }
+        if (!string.IsNullOrWhiteSpace(work.notice)) TimeManager.Instance?.RecordDayNotice(work.notice);
+        if (work.outputCount > 0)
+        {
+            // 沿用既有采收政策：成熟轮次已经消耗，入库失败则记录当次损失，不建立第二份待领奖状态。
+            WarehouseManager warehouse = WarehouseManager.Instance;
+            InventoryBatchResult delivery = warehouse?.TryApplyBatch(
+                new[] { new InventoryOperation(work.outputItemId, work.outputCount) });
+            if (delivery == null || !delivery.Success)
+            {
+                string itemName = ItemDatabase.FindDefinition(work.outputItemId)?.itemName ?? work.outputItemId;
+                TimeManager.Instance?.RecordDayNotice($"{outcome.targetDisplayName}采收的{itemName}因{delivery?.Reason ?? "仓库尚未初始化"}而损失");
+            }
         }
         outcome.executed = true;
-        outcome.worldChanged = true;
+        outcome.worldChanged = work.worldChanged;
         return outcome;
     }
 }

@@ -21,8 +21,6 @@ public static class FacilityRules
     public const int WarehouseSlots = 10;
     public const int SecretRealmDays = 5;
     public const int SecretRealmMaterialReward = 3;
-    public const int AlchemyDays = 3;
-    public const int AlchemyPillReward = 1;
 
     public static float TrainingMultiplier(bool available) => available ? 1f : 0.8f;
     public static int FailureInjuryDays(bool protectionArrayAvailable) => protectionArrayAvailable ? 1 : 3;
@@ -30,19 +28,17 @@ public static class FacilityRules
 
     public static int ActionDays(FacilityType facility)
     {
-        return facility == FacilityType.SecretRealm ? SecretRealmDays :
-               facility == FacilityType.AlchemyRoom ? AlchemyDays : 1;
+        return facility == FacilityType.SecretRealm ? SecretRealmDays : 1;
     }
 
     public static int ActionOutput(FacilityType facility)
     {
-        return facility == FacilityType.SecretRealm ? SecretRealmMaterialReward :
-               facility == FacilityType.AlchemyRoom ? AlchemyPillReward : 0;
+        return facility == FacilityType.SecretRealm ? SecretRealmMaterialReward : 0;
     }
 
     public static bool UsesFixedFacilityAction(FacilityType facility)
     {
-        return facility == FacilityType.SecretRealm || facility == FacilityType.AlchemyRoom;
+        return facility == FacilityType.SecretRealm;
     }
 
 }

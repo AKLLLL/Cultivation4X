@@ -12,7 +12,7 @@ public static class GameFlowPermission
     public static bool IsSectEstablished(FoundingState founding) =>
         founding != null && founding.sectCreated;
 
-    /// <summary>初创发展完成（修复 + 功法理解 + 路线设施）。只影响发展内容节奏，不影响宗门成立。</summary>
+    /// <summary>“在青石村立足”完成：供给交付、聚灵阵、成长应用与村庄恢复。完成标记保留为历史结果。</summary>
     public static bool IsFoundingDevelopmentComplete(FoundingState founding) =>
         founding != null && founding.completed;
 

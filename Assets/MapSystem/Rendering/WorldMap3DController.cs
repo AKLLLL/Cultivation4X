@@ -18,6 +18,7 @@ namespace Cultivation4X.WorldMap
         [SerializeField] private WorldMapInteractionController interaction;
         [SerializeField] private WorldMapHudController hud;
         private bool foundingTransitionPending;
+        private readonly MountainCommandMenu villageMenu = new MountainCommandMenu();
         private static int gameFlowDiagSequence;
         private TerrainRenderer.MapDetailLevel lastSelectionDetailLevel =
             TerrainRenderer.MapDetailLevel.Mid;
@@ -57,6 +58,7 @@ namespace Cultivation4X.WorldMap
                 hud.CellInteractionRequested += HandleCellInteraction;
             }
             if (interaction != null) interaction.CellPicked += HandleCellPicked;
+            if (hud != null) hud.VillageMenu = villageMenu;
         }
 
         private IEnumerator Start()
@@ -69,6 +71,7 @@ namespace Cultivation4X.WorldMap
             if (PlayerManager.Instance != null)
                 PlayerManager.Instance.OnFoundingChanged += HandleGameplayChanged;
             WorldMapSession.ProgressChanged += HandleGameplayChanged;
+            if (TimeManager.Instance != null) TimeManager.Instance.OnDayPassed += RefreshVillageDay;
             GameFlowStateManager.Instance.StateChanged += HandleFlowStateChanged;
             ApplyCurrentWorld();
         }
@@ -126,6 +129,11 @@ namespace Cultivation4X.WorldMap
         {
             SelectedLocation = ResolveLocationAt(cellIndex);
             RefreshPresentation();
+        }
+
+        private void RefreshVillageDay(int day)
+        {
+            if (MountainOrders.IsMountain && IsWorldMapActive) RefreshPresentation();
         }
 
         public void SelectCellFromUi(int cellIndex)
@@ -189,7 +197,7 @@ namespace Cultivation4X.WorldMap
                     break;
                 case CellInteractionOptionType.PlanHerbZone:
                     if (SectFunctionalZoneRules.TryPlan(WorldMapSession.Current, WorldMapSession.Progress,
-                        interaction.SelectedCellIndex, out _, out string planReason))
+                        interaction.SelectedCellIndex, option.definitionId, out _, out string planReason))
                     {
                         WorldMapSession.NotifyProgressChanged();
                         SaveManager.Instance?.AutoSave();
@@ -198,6 +206,22 @@ namespace Cultivation4X.WorldMap
                     break;
                 case CellInteractionOptionType.CancelFunctionalZone:
                     hud?.RequestZoneCancellationConfirmation(interaction.SelectedCellIndex);
+                    break;
+                case CellInteractionOptionType.ArrangeTransplant:
+                    if (SectFunctionalZoneRules.TryArrangeTransplant(WorldMapSession.Current, WorldMapSession.Progress,
+                        interaction.SelectedCellIndex, option.actorId, out string transplantReason))
+                    {
+                        WorldMapSession.NotifyProgressChanged();
+                        SaveManager.Instance?.AutoSave();
+                    }
+                    else
+                    {
+                        GameDebugConfig.LogWorldMapWarning(transplantReason);
+                        RefreshPresentation();
+                    }
+                    break;
+                case CellInteractionOptionType.OpenMonthlyPlan:
+                    UIManager.Instance?.OpenWindow(UIWindowId.MonthlyPlan);
                     break;
                 case CellInteractionOptionType.ConfirmCancelFunctionalZone:
                     if (SectFunctionalZoneRules.TryCancel(WorldMapSession.Progress,
@@ -439,8 +463,18 @@ namespace Cultivation4X.WorldMap
                     false);
             }
 
+            int selected = interaction != null ? interaction.SelectedCellIndex : -1;
+            if (map.generationSettings?.singleMountain == true)
+            {
+                var founding = PlayerManager.Instance?.playerData?.founding;
+                if (selected < 0) selected = founding?.selectedWorldCellIndex ?? -1;
+                renderPipeline.RefreshVillageMarkers(founding,
+                    NPCManager.Instance?.GetLivingNPC().Select(n => n.Character),
+                    MountainThreatRules.VisibleRaiders(), MountainThreatRules.IsDown);
+                renderPipeline.RefreshVillageRoute(villageMenu.PreviewRoute(map, selected));
+            }
             if (hud != null)
-                hud.Refresh(map, progress, interaction != null ? interaction.SelectedCellIndex : -1,
+                hud.Refresh(map, progress, selected,
                     false, HasSectBase, RevealAll, PlayerManager.Instance?.playerData);
         }
 
@@ -487,9 +521,14 @@ namespace Cultivation4X.WorldMap
 
         private System.Collections.IEnumerator FinishFoundingTransition()
         {
-            yield return new WaitForSecondsRealtime(2.4f);
+            bool sectOpening = WorldMapSession.Current?.generationSettings?.IsSectOpening == true;
+            float dismissTime = Time.realtimeSinceStartup + (sectOpening ? 8f : 2.4f);
+            while (hud != null && hud.FoundingTransitionVisible && Time.realtimeSinceStartup < dismissTime)
+                yield return null;
             foundingTransitionPending = false;
             if (hud != null) hud.ShowFoundingTransition(false);
+            if (sectOpening && WorldMapSession.Progress?.exploredCellIndices?.Count > 0)
+                SelectCellFromUi(WorldMapSession.Progress.exploredCellIndices[0]);
             RefreshPresentation();
         }
 
@@ -532,6 +571,7 @@ namespace Cultivation4X.WorldMap
             if (GameFlowStateManager.Instance != null)
                 GameFlowStateManager.Instance.StateChanged -= HandleFlowStateChanged;
             WorldMapSession.ProgressChanged -= HandleGameplayChanged;
+            if (TimeManager.Instance != null) TimeManager.Instance.OnDayPassed -= RefreshVillageDay;
             if (renderPipeline != null) renderPipeline.ClearAll();
         }
     }

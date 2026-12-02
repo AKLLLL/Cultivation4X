@@ -35,6 +35,77 @@ public class TerrainPresentationTests
     }
 
     [Test]
+    public void TerritoryArtwork_RealPrefabFollowsOwnershipVisibilityAndCropStage()
+    {
+        GameObject prefab = Resources.Load<GameObject>("Prefab/WorldMap3D");
+        var icons = UnityEngine.Object.Instantiate(prefab.GetComponentInChildren<MapIconRenderer>(true));
+        var ground = UnityEngine.Object.Instantiate(prefab.GetComponentInChildren<WorldMapInfluenceOverlayRenderer>(true));
+        try
+        {
+            var map = BuildMap(Cell(0, LandformType.Plain), Cell(1, LandformType.Plain),
+                Cell(2, LandformType.Plain), Cell(3, LandformType.DeepWater), Cell(4, LandformType.Plain));
+            var progress = new WorldMapProgressState();
+            for (int i = 0; i < 5; i++)
+                progress.cellInfluences.Add(new CellInfluenceState { cellIndex = i,
+                    level = InfluenceLevel.Outer, controllerSectId = i == 4 ? "other" : WorldMapProgressRules.PlayerSectOwnerId });
+            var village = new WorldLocation { id = WorldLocationRules.StarterVillageId, type = LocationType.Village,
+                name = "青石村", position = Vector2Int.right };
+            map.locations.Add(village.id, village);
+            map.locations.Add(WorldLocationRules.PlayerSectId, new WorldLocation { id = WorldLocationRules.PlayerSectId,
+                type = LocationType.Sect, position = Vector2Int.zero });
+            var plot = new SectFunctionalZoneState { cellIndex = 2, zoneId = "test", definitionId = "herb_qingling_zone" };
+            progress.functionalZones.Add(plot);
+            ground.Render(map, progress);
+            var surface = ground.transform.Find("SectTerritoryGround");
+            Assert.AreEqual(3 * 7, surface.GetComponent<MeshFilter>().sharedMesh.vertexCount,
+                "Only three player-owned land cells receive ground art");
+            Assert.AreEqual("TerrainBackdrop", surface.GetComponent<MeshRenderer>().sharedMaterial.mainTexture.name);
+            Assert.IsFalse(UnityEditor.ShaderUtil.ShaderHasError(surface.GetComponent<MeshRenderer>().sharedMaterial.shader));
+            foreach (FunctionalZoneStage stage in Enum.GetValues(typeof(FunctionalZoneStage)))
+            {
+                plot.stage = stage;
+                icons.Render(map, progress);
+                var names = icons.GetComponentsInChildren<SpriteRenderer>(true).Select(r => r.sprite.name).ToArray();
+                string expectedPlot = stage == FunctionalZoneStage.ClearingWithLabor ? "HerbPlotPlanned" : "HerbPlot" + stage;
+                CollectionAssert.AreEquivalent(new[] { "SectGate", "QingshiVillage", expectedPlot }, names);
+            }
+            plot.stage = FunctionalZoneStage.Operational;
+            foreach (float fraction in new[] { 0f, 0.5f, 1f })
+            {
+                plot.harvestProgress = SectFunctionalZoneRules.ProgressThreshold(plot) * fraction;
+                icons.Render(map, progress);
+                var renderer = icons.transform.Find("FunctionalZone_test").GetComponent<SpriteRenderer>();
+                var block = new MaterialPropertyBlock();
+                renderer.GetPropertyBlock(block);
+                Assert.That(block.GetFloat("_CropMaturity"), Is.EqualTo(fraction));
+                Assert.That(block.GetTexture("_SeedlingTex").name, Is.EqualTo("HerbPlotDeveloping"));
+            }
+            var outline = ground.transform.Find("InfluenceOverlay").GetComponent<MeshRenderer>();
+            Assert.Greater(icons.GetComponentInChildren<SpriteRenderer>().sharedMaterial.renderQueue,
+                outline.sharedMaterial.renderQueue, "Influence borders must not paint over roofs");
+            icons.SetSelectedCell(1);
+            Assert.IsTrue(icons.transform.Find("LocationMarker_Village").GetComponent<WorldLocationMarkerView>().IsNameVisible);
+            Assert.IsEmpty(icons.GetComponentsInChildren<Collider>(true));
+            progress.cellInfluences[1].controllerSectId = "other";
+            progress.cellInfluences[2].controllerSectId = "other";
+            icons.Render(map, progress);
+            Assert.AreEqual("SectGate", icons.GetComponentsInChildren<SpriteRenderer>(true).Single().sprite.name);
+            ground.Render(map, progress);
+            Assert.AreEqual(7, ground.transform.Find("SectTerritoryGround").GetComponent<MeshFilter>().sharedMesh.vertexCount);
+            progress.mapSites.Add(new MapSiteData { siteId = "hidden", cellIndex = 1, revealState = MapContentRevealState.Hidden });
+            village.sourceMapSiteId = "hidden";
+            progress.cellInfluences[1].controllerSectId = WorldMapProgressRules.PlayerSectOwnerId;
+            icons.Render(map, progress);
+            Assert.IsNull(icons.transform.Find("LocationMarker_Village"));
+        }
+        finally
+        {
+            UnityEngine.Object.DestroyImmediate(icons.gameObject);
+            UnityEngine.Object.DestroyImmediate(ground.gameObject);
+        }
+    }
+
+    [Test]
     public void MapIconRenderer_RendersOneIconPerSiteAndClearRemovesAll()
     {
         WorldMap map = BuildMap(

@@ -1,3 +1,5 @@
+using System.Linq;
+
 public sealed class DiscipleCenterPresenter
 {
     private readonly DiscipleCenterView view;
@@ -5,6 +7,8 @@ public sealed class DiscipleCenterPresenter
     private string renderedActivityLabel;
     private int? selectedGrowthMonthIndex;
     private bool subscribed;
+    private WarehouseManager subscribedWarehouse;
+    private string itemUseFeedback;
 
     public DiscipleCenterPresenter(DiscipleCenterView view)
     {
@@ -13,6 +17,7 @@ public sealed class DiscipleCenterPresenter
 
     public void Open(string characterId)
     {
+        itemUseFeedback = null;
         if (!string.IsNullOrWhiteSpace(characterId)) selectedCharacterId = characterId;
         Subscribe();
         Refresh();
@@ -21,6 +26,16 @@ public sealed class DiscipleCenterPresenter
     public void Select(string characterId)
     {
         selectedCharacterId = characterId;
+        itemUseFeedback = null;
+        Refresh();
+    }
+
+    public void UseItem(string itemId)
+    {
+        ItemUseService.TryUse(itemId, selectedCharacterId, out ItemUseResult result);
+        itemUseFeedback = result.Success
+            ? result.Preview.Summary + (string.IsNullOrWhiteSpace(result.Reason) ? string.Empty : "\n" + result.Reason)
+            : result.Reason;
         Refresh();
     }
 
@@ -40,13 +55,30 @@ public sealed class DiscipleCenterPresenter
         Refresh();
     }
 
+    internal void ScheduleDose(int day)
+    {
+        itemUseFeedback = NingluTrainingRules.TrySchedule(selectedCharacterId, day, out string reason)
+            ? $"已安排在{GameCalendarRules.FromActiveDay(day, 0f).DateLabel}服用凝露草" : reason;
+        Refresh();
+    }
+
+    internal void CancelDose()
+    {
+        itemUseFeedback = NingluTrainingRules.TryCancel(selectedCharacterId, out string reason)
+            ? "已取消用药，凝露草可重新安排" : reason;
+        Refresh();
+    }
+
     public void Close()
     {
         if (!subscribed) return;
         if (NPCManager.Instance != null) NPCManager.Instance.OnRosterChanged -= Refresh;
         if (TimeManager.Instance != null) TimeManager.Instance.OnDayPassed -= HandleDayPassed;
         if (TimeManager.Instance != null) TimeManager.Instance.OnDayStarted -= HandleDayStarted;
-        if (TimeManager.Instance != null) TimeManager.Instance.OnHourChanged -= HandleHourChanged;
+        if (TimeManager.Instance != null) TimeManager.Instance.OnTimeChanged -= HandleTimeChanged;
+        MonthlyPlanRules.OnPlansChanged -= Refresh;
+        if (subscribedWarehouse != null) subscribedWarehouse.OnInventoryChanged -= Refresh;
+        subscribedWarehouse = null;
         subscribed = false;
     }
 
@@ -56,7 +88,10 @@ public sealed class DiscipleCenterPresenter
         if (NPCManager.Instance != null) NPCManager.Instance.OnRosterChanged += Refresh;
         if (TimeManager.Instance != null) TimeManager.Instance.OnDayPassed += HandleDayPassed;
         if (TimeManager.Instance != null) TimeManager.Instance.OnDayStarted += HandleDayStarted;
-        if (TimeManager.Instance != null) TimeManager.Instance.OnHourChanged += HandleHourChanged;
+        if (TimeManager.Instance != null) TimeManager.Instance.OnTimeChanged += HandleTimeChanged;
+        MonthlyPlanRules.OnPlansChanged += Refresh;
+        subscribedWarehouse = WarehouseManager.Instance;
+        if (subscribedWarehouse != null) subscribedWarehouse.OnInventoryChanged += Refresh;
         subscribed = true;
     }
 
@@ -64,16 +99,15 @@ public sealed class DiscipleCenterPresenter
 
     private void HandleDayStarted(GameDateTime _) => Refresh();
 
-    private void HandleHourChanged(GameDateTime _)
+    private void HandleTimeChanged(GameDateTime _)
     {
         string currentActivityLabel = CurrentActivityLabel();
         if (!string.Equals(currentActivityLabel, renderedActivityLabel, System.StringComparison.Ordinal)) Refresh();
     }
 
-    private string CurrentActivityLabel() =>
-        string.IsNullOrWhiteSpace(selectedCharacterId)
-            ? null
-            : TimeManager.Instance?.GetCurrentActivityLabel(selectedCharacterId);
+    private string CurrentActivityLabel() => string.Join("|",
+        (NPCManager.Instance?.GetLivingNPC() ?? Enumerable.Empty<NPCRuntime>())
+        .Select(npc => $"{npc.CharacterId}:{TimeManager.Instance?.GetCurrentActivityLabel(npc.CharacterId)}"));
 
     private void Refresh()
     {
@@ -81,6 +115,7 @@ public sealed class DiscipleCenterPresenter
         selectedCharacterId = snapshot.selectedCharacterId;
         selectedGrowthMonthIndex = snapshot.growthMonthIndex;
         renderedActivityLabel = CurrentActivityLabel();
+        snapshot.itemUseFeedback = itemUseFeedback;
         view.Render(snapshot);
     }
 }

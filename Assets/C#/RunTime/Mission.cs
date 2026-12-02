@@ -19,6 +19,7 @@ public class Mission
     public int RemainingDays { get; private set; }
     // 已经过天数
     public int ElapsedDays { get; private set; }
+    internal MountainOrderState MountainOrder { get; set; }
     // 当前节点索引
     public int CurrentNodeIndex { get; private set; }
     public MissionNodeData CurrentNode { get; private set; }
@@ -26,6 +27,7 @@ public class Mission
     // 任务运行过程中可以不断修改。
     private Reward reward;
     public int CapabilityScore { get; private set; } = 100;
+    public int CultivationCombatPowerContribution { get; private set; }
     public MissionResultTier ResultTier { get; private set; } = MissionResultTier.Qualified;
     private bool hasCapabilitySnapshot;
     public Cultivation4X.WorldMap.MapMissionContext MapContext { get; private set; }
@@ -59,22 +61,7 @@ public class Mission
     {
         Reward reward = new Reward();
 
-        // 物品奖励
-        if (data.itemRewards != null)
-        {
-            foreach (ItemReward item in data.itemRewards)
-            {
-                reward.Items.Add(
-                    new ItemReward()
-                    {
-                        itemId = item.itemId,
-                        count = item.count
-                    });
-            }
-        }
-        if (data.isFacilityAction && !data.isStoryAction &&
-            FacilityRules.UsesFixedFacilityAction(data.requiredFacility) && reward.Items.Count == 1)
-            reward.Items[0].count = FacilityRules.ActionOutput(data.requiredFacility);
+        reward.Items.AddRange(ActionAvailabilityRules.GetActualItemRewards(data));
         
         return reward;
     }
@@ -89,10 +76,7 @@ public class Mission
         CaptureCapabilitySnapshot();
         State = MissionState.Active;
         // 从配置读取耗时
-        RemainingDays = Data.isFacilityAction && !Data.isStoryAction &&
-            FacilityRules.UsesFixedFacilityAction(Data.requiredFacility)
-            ? FacilityRules.ActionDays(Data.requiredFacility)
-            : Data.needDays;
+        RemainingDays = ActionAvailabilityRules.GetActualDuration(Data);
         // NPC进入任务状态
         NPCManager.Instance.StartMission(npc, this);
         Debug.Log($"NPC {npc.Data.npcName} 已经进入忙碌状态！");
@@ -178,50 +162,53 @@ public class Mission
     /// <summary>
     /// 玩家选择任务节点选项
     /// </summary>
+    private bool resolvingOption;
+
     public void SelectOption(int index)
     {
-        if (State != MissionState.WaitingNode)
-            return;
-
-        if (CurrentNode == null)
-            return;
-
-        if (index < 0 ||
-            index >= CurrentNode.options.Count)
-            return;
-
-        MissionOptionData option =
-            CurrentNode.options[index];
-        Debug.Log(
-            $"选择：{option.text}"
-         );
-        if (!CheckRequirement(option))
+        if (resolvingOption || State != MissionState.WaitingNode || CurrentNode?.options == null ||
+            index < 0 || index >= CurrentNode.options.Count) return;
+        MissionManager manager = MissionManager.Instance;
+        if (manager != null && !manager.TryBeginNodeResolution(this)) return;
+        resolvingOption = true;
+        bool changed = false;
+        bool appliedAny = false;
+        bool refreshNode = false;
+        try
         {
-            Debug.Log(
-            $"选择失败：{option.text} 条件不足"
-            );
-            FailMission();
-            return;
+            MissionOptionData option = CurrentNode.options[index];
+            if (option == null) { NodeFailureReason = "节点选项配置无效"; refreshNode = true; return; }
+            if (!CheckRequirement(option))
+            {
+                changed = true;
+                FailMission();
+                return;
+            }
+            if (!PreflightEffects(option)) { refreshNode = true; return; }
+            if (!ApplyEffects(option, out appliedAny))
+            {
+                changed = appliedAny;
+                if (appliedAny) TerminateAfterPartialEffects(NodeFailureReason);
+                else refreshNode = true;
+                return;
+            }
+            changed = true;
+            if (State == MissionState.WaitingNode) ContinueMission();
         }
-
-        if (!PreflightEffects(option))
+        catch (System.Exception)
         {
-            // 效果预检失败：不执行任何效果，任务保持等待并重新弹出节点面板展示原因。
-            MissionManager.Instance?.OnMissionNodeTriggered(this);
-            return;
+            if (appliedAny) { changed = true; TerminateAfterPartialEffects("节点执行异常，已执行结果保留"); }
+            throw;
         }
-
-        if (!ApplyEffects(option))
+        finally
         {
-            // 效果执行失败（如物品不足）：不结算任务、不关闭选择，重新弹出节点面板并展示原因。
-            MissionManager.Instance?.OnMissionNodeTriggered(this);
-            return;
+            resolvingOption = false;
+            manager?.EndNodeResolution(this);
+            if (changed) SaveManager.Instance?.AutoSave();
+            if (refreshNode && State == MissionState.WaitingNode) manager?.OnMissionNodeTriggered(this);
         }
-
-        ContinueMission();
-
-
     }
+
     // 检查选项条件
     private bool CheckRequirement(
     MissionOptionData option)
@@ -257,181 +244,112 @@ public class Mission
         return true;
 
     }
-    // 效果预检；用仓库物品投影按效果顺序模拟 RemoveItem/AddItem，不修改真实数据。
-    private bool PreflightEffects(
-    MissionOptionData option)
+    // 整条选项先预检；仅资源投影由仓库负责，执行时仍保留资源段与其他效果的声明顺序。
+    private bool PreflightEffects(MissionOptionData option)
     {
-        if (option.effects == null)
-            return true;
-
-        WarehouseManager warehouse = WarehouseManager.Instance;
-        if (warehouse == null)
-        {
-            foreach (MissionEffectData effect in option.effects)
-            {
-                if (effect == null)
-                {
-                    NodeFailureReason = "节点效果配置无效";
-                    return false;
-                }
-                if (effect.type == "RemoveItem" || effect.type == "AddItem")
-                {
-                    NodeFailureReason = "仓库系统尚未初始化，无法执行节点效果";
-                    return false;
-                }
-            }
-            return true;
-        }
-
-        System.Collections.Generic.Dictionary<string, int> projection =
-            new System.Collections.Generic.Dictionary<string, int>();
-        foreach (ItemStack item in warehouse.warehouseData == null
-            ? new System.Collections.Generic.List<ItemStack>()
-            : warehouse.warehouseData.items)
-        {
-            if (item == null || string.IsNullOrWhiteSpace(item.itemId) || item.count <= 0)
-                continue;
-            projection.TryGetValue(item.itemId, out int current);
-            projection[item.itemId] = current + item.count;
-        }
-
+        if (option.effects == null) return true;
+        var operations = new System.Collections.Generic.List<InventoryOperation>();
+        long delayedDays = RemainingDays;
         foreach (MissionEffectData effect in option.effects)
         {
-            if (effect == null)
+            if (effect == null) { NodeFailureReason = "节点效果配置无效"; return false; }
+            if (IsResourceEffect(effect))
             {
-                NodeFailureReason = "节点效果配置无效";
-                return false;
+                if (effect.count <= 0) { NodeFailureReason = "节点物品数量必须为正数"; return false; }
+                operations.Add(ToInventoryOperation(effect));
+                continue;
             }
-
-            if (effect.type == "RemoveItem")
-            {
-                if (string.IsNullOrWhiteSpace(effect.itemId) || effect.count <= 0 ||
-                    !projection.TryGetValue(effect.itemId, out int available) || available < effect.count)
-                {
-                    NodeFailureReason = $"材料不足，无法执行：{effect.itemId}";
-                    return false;
-                }
-                available -= effect.count;
-                if (available <= 0) projection.Remove(effect.itemId);
-                else projection[effect.itemId] = available;
-            }
-            else if (effect.type == "AddItem")
-            {
-                if (string.IsNullOrWhiteSpace(effect.itemId) || effect.count <= 0)
-                {
-                    NodeFailureReason = $"仓库无法添加物品：{effect.itemId} x {effect.count}";
-                    return false;
-                }
-                if (ItemDatabase.Instance != null && ItemDatabase.Instance.GetItem(effect.itemId) == null)
-                {
-                    NodeFailureReason = $"仓库无法添加未知物品：{effect.itemId}";
-                    return false;
-                }
-                projection.TryGetValue(effect.itemId, out int available);
-                if (available <= 0)
-                {
-                    if (!WarehouseManager.IsCapacityExemptItem(effect.itemId) &&
-                        projection.Count(item => !WarehouseManager.IsCapacityExemptItem(item.Key)) >= FacilityRules.WarehouseSlots)
-                    {
-                        NodeFailureReason = $"仓库容量不足，无法添加物品：{effect.itemId}";
-                        return false;
-                    }
-                }
-                projection[effect.itemId] = available + effect.count;
-            }
-        }
-
-        return true;
-    }
-    //效果执行；返回是否全部成功。
-    private bool ApplyEffects(
-    MissionOptionData option)
-    {
-        if (option.effects == null)
-            return true;
-        foreach (var effect in option.effects)
-        {
-
             switch (effect.type)
             {
-
-                //获得物品
-                case "AddItem":
-
-                    if (!WarehouseManager.Instance.TryAddItem(
-                        effect.itemId,
-                        effect.count
-                    ))
-                    {
-                        Debug.LogWarning($"任务效果失败，无法添加物品: {effect.itemId} x {effect.count}");
-                        NodeFailureReason = $"仓库无法添加物品：{effect.itemId} x {effect.count}";
-                        return false;
-                    }
-
-                    Debug.Log(
-                    $"获得物品:{effect.itemId} x {effect.count}"
-                    );
-
-                    break;
-
-                //消耗物品
-                case "RemoveItem":
-
-                    bool removed = WarehouseManager.Instance.RemoveItem(
-                        effect.itemId,
-                        effect.count
-                    );
-
-                    if (!removed)
-                    {
-                        Debug.LogWarning($"任务效果失败，物品不足: {effect.itemId}");
-                        NodeFailureReason = $"材料不足，无法执行：{effect.itemId}";
-                        return false;
-                    }
-
-                    Debug.Log(
-                    $"消耗物品:{effect.itemId} x {effect.count}"
-                    );
-
-                    break;
-
-                //增加任务时间
+                case "None": break;
                 case "Delay":
-
-                    RemainingDays += effect.value;
-
-                    Debug.Log(
-                    $"任务增加时间:{effect.value}天"
-                    );
-
+                    delayedDays += effect.value;
+                    if (delayedDays < int.MinValue || delayedDays > int.MaxValue)
+                    { NodeFailureReason = "任务延迟天数无效"; return false; }
                     break;
-
-                //NPC受伤
                 case "Injury":
-
-                    NPCManager.Instance.Injured(
-                        AssignedNPC,
-                        effect.value
-                    );
-
+                    if (effect.value <= 0 || NPCManager.Instance == null || AssignedNPC?.Character?.IsAlive != true)
+                    { NodeFailureReason = "受伤效果的目标或参数无效"; return false; }
                     break;
-
-                //触发事件
                 case "TriggerEvent":
-
-                    RandomEventManager.Instance.TriggerEvent(
-                        effect.eventId,
-                        AssignedNPC
-                    );
-
+                    string reason = "事件系统尚未初始化";
+                    if (RandomEventManager.Instance == null ||
+                        !RandomEventManager.Instance.CanTriggerEvent(effect.eventId, AssignedNPC, out reason))
+                    { NodeFailureReason = reason; return false; }
                     break;
+                default:
+                    NodeFailureReason = $"不支持的节点效果：{effect.type}";
+                    return false;
             }
-
         }
+        if (operations.Count == 0) return true;
+        if (WarehouseManager.Instance == null)
+        { NodeFailureReason = "仓库系统尚未初始化，无法执行节点效果"; return false; }
+        InventoryBatchResult result = WarehouseManager.Instance.PreviewBatch(operations);
+        if (!result.Success) NodeFailureReason = InventoryFailureReason(result.Reason);
+        return result.Success;
+    }
 
+    private static bool IsResourceEffect(MissionEffectData effect) =>
+        effect != null && (effect.type == "AddItem" || effect.type == "RemoveItem");
+
+    private static InventoryOperation ToInventoryOperation(MissionEffectData effect) =>
+        new InventoryOperation(effect.itemId, effect.type == "RemoveItem" ? -effect.count : effect.count);
+
+    private static string InventoryFailureReason(string reason) =>
+        reason != null && reason.StartsWith("物品数量不足", System.StringComparison.Ordinal)
+            ? $"材料不足：{reason}" : reason ?? "仓库无法完成物品变更";
+
+    private bool ApplyEffects(MissionOptionData option, out bool appliedAny)
+    {
+        appliedAny = false;
+        if (option.effects == null) return true;
+        for (int index = 0; index < option.effects.Count;)
+        {
+            MissionEffectData effect = option.effects[index];
+            if (IsResourceEffect(effect))
+            {
+                var operations = new System.Collections.Generic.List<InventoryOperation>();
+                while (index < option.effects.Count && IsResourceEffect(option.effects[index]))
+                    operations.Add(ToInventoryOperation(option.effects[index++]));
+                InventoryBatchResult result = WarehouseManager.Instance.TryApplyBatch(operations);
+                if (!result.Success) { NodeFailureReason = InventoryFailureReason(result.Reason); return false; }
+                appliedAny = true;
+                continue;
+            }
+            index++;
+            if (effect.type == "None" || effect.type == "Delay" && effect.value == 0) continue;
+            // 标记在领域调用之前：若调用中抛错，不能重放此前已发生的效果。
+            appliedAny = true;
+            switch (effect.type)
+            {
+                case "Delay": RemainingDays += effect.value; break;
+                case "Injury": NPCManager.Instance.Injured(AssignedNPC, effect.value); break;
+                case "TriggerEvent":
+                    string reason = "事件系统尚未初始化";
+                    if (RandomEventManager.Instance == null ||
+                        !RandomEventManager.Instance.TryTriggerEvent(effect.eventId, AssignedNPC, out reason))
+                    { NodeFailureReason = reason; return false; }
+                    break;
+                default: NodeFailureReason = $"不支持的节点效果：{effect.type}"; return false;
+            }
+            if (State != MissionState.WaitingNode)
+            { NodeFailureReason = "节点效果使任务终止"; return false; }
+        }
         return true;
     }
-   
+
+    internal void TerminateAfterPartialEffects(string reason)
+    {
+        NodeFailureReason = reason;
+        // 已完成/已失败的任务不能因为后续处理异常重新回到可领奖或可选择状态。
+        if (State == MissionState.Completed || State == MissionState.Cancelled || State == MissionState.Failed) return;
+        State = MissionState.Failed;
+        CurrentNode = null;
+        MissionManager.Instance?.RecordPartialEffectsFailure(this, reason);
+        MissionManager.Instance?.RemoveMission(this);
+    }
+
     //节点选择后继续任务
     private void ContinueMission()
     {
@@ -448,7 +366,7 @@ public class Mission
 
         if (State == MissionState.Active && RemainingDays <= 0)
         {
-            MissionManager.Instance.EvaluateMission(this);
+            MissionManager.Instance.EvaluateMissionAfterNode(this);
             return;
         }
 
@@ -536,8 +454,10 @@ public class Mission
         AssignedNPC = npc;
         hasCapabilitySnapshot = saved.hasCapabilitySnapshot;
         CapabilityScore = saved.capabilityScore;
+        CultivationCombatPowerContribution = saved.cultivationCombatPowerContribution;
         ResultTier = saved.resultTier;
         MapContext = saved.mapContext;
+        MountainOrder = saved.mountainOrder;
         if (!hasCapabilitySnapshot && npc != null) CaptureCapabilitySnapshot();
         if (Data.nodes != null && CurrentNodeIndex < Data.nodes.Count && State == MissionState.WaitingNode)
             CurrentNode = Data.nodes[CurrentNodeIndex];
@@ -561,8 +481,10 @@ public class Mission
             reward = reward,
             hasCapabilitySnapshot = hasCapabilitySnapshot,
             capabilityScore = CapabilityScore,
+            cultivationCombatPowerContribution = CultivationCombatPowerContribution,
             resultTier = ResultTier
-            ,mapContext = MapContext
+            ,mapContext = MapContext,
+            mountainOrder = MountainOrder
         };
     }
 
@@ -591,6 +513,7 @@ public class Mission
         if (hasCapabilitySnapshot || AssignedNPC == null) return;
         MissionCapabilityEvaluation evaluation = CharacterCapabilityRules.EvaluateMission(Data, AssignedNPC);
         CapabilityScore = evaluation.score;
+        CultivationCombatPowerContribution = CharacterCapabilityRules.CalculateCultivationCombatPower(AssignedNPC);
         ResultTier = evaluation.tier;
         hasCapabilitySnapshot = true;
     }

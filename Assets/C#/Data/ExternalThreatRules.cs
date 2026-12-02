@@ -57,7 +57,9 @@ public static class ExternalThreatRules
     public static bool ValidateDefinition(ExternalThreatDefinition definition, out string reason)
     {
         if (definition == null || string.IsNullOrWhiteSpace(definition.id)) { reason = "缺少 ID"; return false; }
-        if (definition.threatPower <= 0 || definition.activationDelayDays < 1 || definition.raidIntervalDays < 1)
+        if (definition.threatPower <= 0 || definition.activationDelayDays < 1 || definition.raidIntervalDays < 1 ||
+            definition.triggerRelation < 0 || definition.triggerRelation > 100 ||
+            definition.raidLaborLoss < 0 || definition.defenseMaterialCost < 0)
         { reason = "战力或日期参数无效"; return false; }
         if (string.IsNullOrWhiteSpace(definition.investigationMissionId) ||
             string.IsNullOrWhiteSpace(definition.discoveredEventId))
@@ -76,21 +78,30 @@ public static class ExternalThreatRules
 
     public static bool TryScheduleFromRelation(int currentDay)
     {
-        VillageState village = PlayerManager.Instance?.playerData?.founding?.village;
+        if (MountainThreatRules.OnMountain) return false;
+        FoundingState founding = PlayerManager.Instance?.playerData?.founding;
+        VillageState village = founding?.village;
         ActiveThreatState state = GetState();
         ExternalThreatDefinition definition = GetDefinition(QingshiThreatId);
-        if (village == null || state == null || definition == null ||
+        if (village == null || state == null || definition == null || founding.firstLaborDeliveryDay < 0 ||
             village.relation < definition.triggerRelation || state.status != ExternalThreatStatus.None)
             return false;
         state.threatId = definition.id;
         state.status = ExternalThreatStatus.Scheduled;
         state.scheduledDay = Math.Max(0, currentDay) + definition.activationDelayDays;
+        TimeManager.Instance?.RecordThreatNotice($"青石村预警：预计第 {state.scheduledDay} 天兽群逼近，可提前调查并准备防御材料");
+        TryEnqueueDiscoveryNotification(state, definition);
         PlayerManager.Instance.NotifyFoundingChanged();
         return true;
     }
 
-    public static void ProcessDay(int day)
+    public static void ProcessDay(int day, List<DiscipleDayExecutionResult> executions = null)
     {
+        if (MountainThreatRules.OnMountain)
+        {
+            MountainThreatRules.ProcessDay(day);
+            return;
+        }
         ActiveThreatState state = GetState();
         if (state == null || state.status == ExternalThreatStatus.None)
         {
@@ -100,19 +111,23 @@ public static class ExternalThreatRules
         ExternalThreatDefinition definition = GetDefinition(state.threatId);
         if (definition == null) return;
 
-        if (state.status == ExternalThreatStatus.Scheduled && day >= state.scheduledDay)
+        if (state.status == ExternalThreatStatus.Scheduled)
         {
+            TryEnqueueDiscoveryNotification(state, definition);
+            if (day < state.scheduledDay) return;
             state.status = ExternalThreatStatus.Active;
             state.activatedDay = day;
-            state.intelligence = 0;
             state.nextRaidDay = day + definition.raidIntervalDays;
-            TryEnqueueDiscoveryNotification(state, definition);
+            TimeManager.Instance?.RecordThreatNotice($"青石村兽群已经逼近，可安排弟子应战；下次冲击为第 {state.nextRaidDay} 天");
             PlayerManager.Instance?.NotifyFoundingChanged();
             return;
         }
 
         if (state.status == ExternalThreatStatus.Active)
         {
+            // 当天应战优先，守住村庄后不再承受同日袭击压力。
+            ProcessSubmittedResponse(state, definition, day, executions);
+            if (state.status != ExternalThreatStatus.Active) return;
             if (!state.discoveryNotificationEnqueued)
                 TryEnqueueDiscoveryNotification(state, definition);
             if (day < state.nextRaidDay) return;
@@ -133,6 +148,7 @@ public static class ExternalThreatRules
     /// </summary>
     public static bool ApplyBeastLairClearance(int currentDay)
     {
+        if (MountainThreatRules.OnMountain) return false;
         ActiveThreatState state = GetState();
         if (state == null) return false;
         if (state.status == ExternalThreatStatus.None)
@@ -152,6 +168,7 @@ public static class ExternalThreatRules
             state.nextRaidDay = Math.Max(currentDay + 1, state.nextRaidDay + 1);
         }
         else return false;
+        PlayerManager.Instance?.EvaluateFoundingCompletion();
         PlayerManager.Instance?.NotifyFoundingChanged();
         TimeManager.Instance?.RecordThreatNotice("地图兽巢已处理，外部兽潮威胁被抑制或延后");
         return true;
@@ -160,7 +177,8 @@ public static class ExternalThreatRules
     private static bool TryEnqueueDiscoveryNotification(ActiveThreatState state,
         ExternalThreatDefinition definition)
     {
-        if (state == null || definition == null || state.status != ExternalThreatStatus.Active ||
+        if (state == null || definition == null ||
+            (state.status != ExternalThreatStatus.Scheduled && state.status != ExternalThreatStatus.Active) ||
             state.discoveryNotificationEnqueued || EventManager.Instance == null)
             return false;
         if (!EventManager.Instance.TryEnqueueEventById(definition.discoveredEventId, null))
@@ -174,7 +192,8 @@ public static class ExternalThreatRules
     public static int AddIntelligence(NPCRuntime investigator)
     {
         ActiveThreatState state = GetState();
-        if (state == null || state.status != ExternalThreatStatus.Active || investigator == null) return 0;
+        if (state == null || (state.status != ExternalThreatStatus.Scheduled && state.status != ExternalThreatStatus.Active) ||
+            investigator == null) return 0;
         int gain = Mathf.Clamp(10 + investigator.Intelligence, 15, 30);
         int before = state.intelligence;
         state.intelligence = Mathf.Clamp(state.intelligence + gain, 0, 100);
@@ -193,25 +212,114 @@ public static class ExternalThreatRules
     {
         ActiveThreatState state = GetState();
         if (state == null || state.status != ExternalThreatStatus.Active) { reason = "当前没有可处理的外部威胁"; return false; }
+        if (state.responseDay >= 0) { reason = $"已安排第 {state.responseDay} 天应对，不能重复提交"; return false; }
+        if (TimeManager.Instance?.IsAdvancingDay == true || TimeManager.Instance?.HasSettlementFailed == true)
+        { reason = "当天正在结算或结算失败，暂不能安排应战"; return false; }
+        if (!Enum.IsDefined(typeof(CombatPlanType), plan)) { reason = "处理方案无效"; return false; }
+        ExternalThreatDefinition definition = GetDefinition(state.threatId);
+        if (definition == null) { reason = "威胁配置不存在"; return false; }
         if (plan == CombatPlanType.RetreatToCave) { reason = null; return true; }
-        List<NPCRuntime> party = NormalizeParty(participants);
-        if (party.Count < 1 || party.Count > 3) { reason = "必须选择1至3名空闲且存活的弟子"; return false; }
-        if (plan == CombatPlanType.SimpleDefense &&
-            (WarehouseManager.Instance == null || WarehouseManager.Instance.GetItemCount(FacilityRules.BasicMaterialId) < GetDefinition(state.threatId).defenseMaterialCost))
+        if (!ValidateParty(participants, false, out _, out reason)) return false;
+        if (!HasPreparationMaterials(definition, plan))
         { reason = "基础材料不足"; return false; }
         reason = null;
         return true;
     }
 
+    public static bool IsReservedForResponse(string characterId, int day)
+    {
+        ActiveThreatState state = PlayerManager.Instance?.playerData?.founding?.externalThreat;
+        return !string.IsNullOrWhiteSpace(characterId) && state?.status == ExternalThreatStatus.Active &&
+            state.responseDay == day && state.selectedPlan != CombatPlanType.RetreatToCave &&
+            state.selectedCharacterIds?.Contains(characterId) == true;
+    }
+
+    public static bool TrySubmitResponse(IEnumerable<NPCRuntime> participants, CombatPlanType plan, out string reason)
+    {
+        List<NPCRuntime> requested = participants?.ToList();
+        if (!CanRespond(requested, plan, out reason)) return false;
+        ActiveThreatState state = GetState();
+        state.selectedPlan = plan;
+        state.selectedCharacterIds = plan == CombatPlanType.RetreatToCave ? new List<string>() :
+            requested.Select(item => item.CharacterId).OrderBy(id => id, StringComparer.Ordinal).ToList();
+        state.responseDay = TimeManager.Instance?.SettlementDay ?? 1;
+        PlayerManager.Instance?.NotifyFoundingChanged();
+        SaveManager.Instance?.AutoSave();
+        reason = null;
+        return true;
+    }
+
+    /// <summary>旧入口只提交当日命令；返回安排信息，真实战果由 ProcessDay 生成。</summary>
     public static ThreatResolutionRecord ResolveThreat(IEnumerable<NPCRuntime> participants, CombatPlanType plan, out string reason)
     {
-        if (!CanRespond(participants, plan, out reason)) return null;
+        if (!TrySubmitResponse(participants, plan, out reason)) return null;
         ActiveThreatState state = GetState();
-        ExternalThreatDefinition definition = GetDefinition(state.threatId);
-        List<NPCRuntime> party = NormalizeParty(participants);
+        return new ThreatResolutionRecord
+        {
+            day = state.responseDay,
+            plan = state.selectedPlan,
+            participantIds = new List<string>(state.selectedCharacterIds),
+            narrative = $"已安排第 {state.responseDay} 天{PlanName(plan)}，在当日日结执行。"
+        };
+    }
+
+    private static void ProcessSubmittedResponse(ActiveThreatState state, ExternalThreatDefinition definition,
+        int day, List<DiscipleDayExecutionResult> executions)
+    {
+        if (state.responseDay < 0 || day < state.responseDay) return;
+        List<string> participantIds = new List<string>(state.selectedCharacterIds ?? new List<string>());
+        string reason = null;
+        List<NPCRuntime> party = new List<NPCRuntime>();
+        if (day != state.responseDay) reason = "应战安排已过期，请重新安排";
+        else if (!Enum.IsDefined(typeof(CombatPlanType), state.selectedPlan)) reason = "处理方案失效";
+        else if (state.selectedPlan != CombatPlanType.RetreatToCave)
+        {
+            if (ValidateParty(participantIds.Select(id => NPCManager.Instance?.GetRuntime(id)), true,
+                    out party, out reason))
+            {
+                if (executions != null)
+                {
+                    foreach (string id in participantIds)
+                    {
+                        DiscipleDayExecutionResult execution = executions.FirstOrDefault(result => result.discipleId == id);
+                        if (execution?.actualActivity == DiscipleActivityKind.ThreatResponse && execution.executed) continue;
+                        reason = string.IsNullOrWhiteSpace(execution?.failureReason)
+                            ? "参与弟子当天无法完成应战准备" : execution.failureReason;
+                        break;
+                    }
+                }
+                if (reason == null && !HasPreparationMaterials(definition, state.selectedPlan)) reason = "防御材料不足";
+            }
+        }
+        if (reason == null && state.selectedPlan == CombatPlanType.SimpleDefense && definition.defenseMaterialCost > 0 &&
+            !WarehouseManager.Instance.RemoveItem(FacilityRules.BasicMaterialId, definition.defenseMaterialCost))
+            reason = "准备资源扣除失败";
+        if (reason != null)
+        {
+            ClearSubmittedResponse(state);
+            foreach (DiscipleDayExecutionResult execution in executions ?? new List<DiscipleDayExecutionResult>())
+            {
+                if (!participantIds.Contains(execution.discipleId)) continue;
+                execution.actionId = "threat_response_cancelled";
+                execution.actionDisplayName = "应战准备取消";
+                execution.executed = false;
+                execution.failureReason = reason;
+            }
+            TimeManager.Instance?.RecordThreatNotice($"应战准备取消：{reason}；未扣除防御材料，请重新安排");
+            PlayerManager.Instance?.NotifyFoundingChanged();
+            SaveManager.Instance?.AutoSave();
+            return;
+        }
+
+        ResolveSubmittedResponse(state, definition, party, state.selectedPlan, day);
+    }
+
+    private static void ResolveSubmittedResponse(ActiveThreatState state, ExternalThreatDefinition definition,
+        List<NPCRuntime> party, CombatPlanType plan, int day)
+    {
         ThreatResolutionRecord record = new ThreatResolutionRecord
         {
-            day = TimeManager.Instance == null ? 0 : TimeManager.Instance.CurrentDay,
+            day = day,
             plan = plan,
             participantIds = party.Select(item => item.CharacterId).ToList()
         };
@@ -222,18 +330,17 @@ public static class ExternalThreatRules
             record.narrative = "宗门退守洞府，保住了弟子与库存，但青石村独自承受了野兽冲击。";
             Complete(state, record);
             MissionManager.Instance?.CancelLaborMissionsUntilValid();
-            reason = null;
-            return record;
+            return;
         }
 
-        if (plan == CombatPlanType.SimpleDefense &&
-            !WarehouseManager.Instance.RemoveItem(FacilityRules.BasicMaterialId, definition.defenseMaterialCost))
-        { reason = "准备资源扣除失败"; return null; }
         List<CombatantPower> powers = party.Select(item => new CombatantPower
         {
             characterId = item.CharacterId,
-            power = CharacterCapabilityRules.CalculateCombatPower(item, 0)
+            power = CharacterCapabilityRules.CalculateCombatPower(item)
         }).ToList();
+        // 保存本次参战时的派生贡献，战斗后的经验、伤病和通知不改变这次证据。
+        Dictionary<string, int> cultivationContributions = party.ToDictionary(
+            item => item.CharacterId, CharacterCapabilityRules.CalculateCultivationCombatPower);
         float preparation = plan == CombatPlanType.SimpleDefense
             ? (PlayerManager.Instance.HasFacility(FacilityType.ProtectionArray) ? 1.25f : 1.2f)
             : 1f;
@@ -248,18 +355,25 @@ public static class ExternalThreatRules
             .ThenBy(item => item.characterId, StringComparer.Ordinal).First().characterId;
         ApplyCombatOutcome(record, party);
         record.narrative = BuildNarrative(definition, plan, record, party);
+        if (record.combat.resultTier == CombatResultTier.PerfectVictory ||
+            record.combat.resultTier == CombatResultTier.Victory ||
+            record.combat.resultTier == CombatResultTier.CostlyVictory)
+        {
+            foreach (NPCRuntime participant in party)
+                if (PlayerManager.Instance?.RecordFirstGrowthApplied(participant.CharacterId,
+                        cultivationContributions[participant.CharacterId], record.day) == true)
+                    break;
+        }
         Complete(state, record);
         MissionManager.Instance?.CancelLaborMissionsUntilValid();
-        reason = null;
-        return record;
     }
 
     public static CombatResolution Preview(IEnumerable<NPCRuntime> participants, CombatPlanType plan)
     {
         ActiveThreatState state = GetState();
         ExternalThreatDefinition definition = state == null ? null : GetDefinition(state.threatId);
-        List<NPCRuntime> party = NormalizeParty(participants);
-        if (definition == null || party.Count == 0 || plan == CombatPlanType.RetreatToCave) return null;
+        if (definition == null || plan == CombatPlanType.RetreatToCave ||
+            !ValidateParty(participants, true, out List<NPCRuntime> party, out _)) return null;
         float preparation = plan == CombatPlanType.SimpleDefense
             ? (PlayerManager.Instance?.HasFacility(FacilityType.ProtectionArray) == true ? 1.25f : 1.2f)
             : 1f;
@@ -280,15 +394,31 @@ public static class ExternalThreatRules
             PlayerManager.Instance?.ChangeVillageLabor(10, FoundingRules.VillageLabor);
     }
 
-    private static List<NPCRuntime> NormalizeParty(IEnumerable<NPCRuntime> participants)
+    private static bool ValidateParty(IEnumerable<NPCRuntime> participants, bool allowOwnReservation,
+        out List<NPCRuntime> party, out string reason)
     {
-        return (participants ?? Enumerable.Empty<NPCRuntime>())
-            .Where(item => item != null && item.Character.IsAlive && item.State == NPCState.Idle)
-            .GroupBy(item => item.CharacterId)
-            .Select(group => group.First())
-            .OrderBy(item => item.CharacterId, StringComparer.Ordinal)
-            .Take(4)
-            .ToList();
+        party = (participants ?? Enumerable.Empty<NPCRuntime>()).ToList();
+        if (party.Count < 1 || party.Count > 3)
+        { reason = "必须选择1至3名空闲且健康的弟子"; return false; }
+        if (party.Any(item => item?.Character == null || string.IsNullOrWhiteSpace(item.CharacterId) ||
+                !item.Character.IsAlive || item.Health != HealthState.Healthy || item.State != NPCState.Idle ||
+                item.CurrentMission != null || NPCManager.Instance?.GetRuntime(item.CharacterId) != item ||
+                (!allowOwnReservation && !item.CanDispatch())) ||
+            party.Select(item => item.CharacterId).Distinct(StringComparer.Ordinal).Count() != party.Count)
+        { reason = "参战人员失效、伤病或已有其他任务，请重新选择完整队伍"; return false; }
+        party = party.OrderBy(item => item.CharacterId, StringComparer.Ordinal).ToList();
+        reason = null;
+        return true;
+    }
+
+    private static bool HasPreparationMaterials(ExternalThreatDefinition definition, CombatPlanType plan) =>
+        plan != CombatPlanType.SimpleDefense || definition.defenseMaterialCost == 0 ||
+        WarehouseManager.Instance?.GetItemCount(FacilityRules.BasicMaterialId) >= definition.defenseMaterialCost;
+
+    private static void ClearSubmittedResponse(ActiveThreatState state)
+    {
+        state.responseDay = -1;
+        state.selectedCharacterIds = new List<string>();
     }
 
     private static void ApplyRaidPressure(ExternalThreatDefinition definition)
@@ -363,9 +493,10 @@ public static class ExternalThreatRules
     private static void Complete(ActiveThreatState state, ThreatResolutionRecord record)
     {
         state.status = ExternalThreatStatus.Resolved;
-        state.selectedPlan = record.plan;
-        state.selectedCharacterIds = new List<string>(record.participantIds);
+        ClearSubmittedResponse(state);
         state.resolution = record;
+        TimeManager.Instance?.RecordThreatNotice(record.narrative);
+        PlayerManager.Instance?.EvaluateFoundingCompletion();
         PlayerManager.Instance?.NotifyFoundingChanged();
         SaveManager.Instance?.AutoSave();
     }

@@ -109,6 +109,16 @@
     ]
   },
   {
+    "id": "sect_transplant_ninglu",
+    "displayName": "凝露草留种入圃",
+    "executionKind": "SectDuty",
+    "sectDutyEffectId": "transplant_ninglu",
+    "tags": [ "sect_duty", "herb" ],
+    "identityIds": [ "inner_disciple" ],
+    "baseline": 1,
+    "scoreTerms": []
+  },
+  {
     "id": "sect_care_herbs",
     "displayName": "照料灵草",
     "executionKind": "SectDuty",

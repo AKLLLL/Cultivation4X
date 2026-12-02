@@ -109,9 +109,8 @@ public class MissionPanel : MonoBehaviour
         }
         else
         {
-            if (!MissionManager.Instance.CanTriggerMission(selectedMissionData.id, selectedNPC, out string reason))
+            if (!MissionManager.Instance.TryTriggerMission(selectedMissionData.id, selectedNPC, out string reason))
             { if (statusText != null) statusText.text = reason; return; }
-            MissionManager.Instance.TriggerMission(selectedMissionData.id, selectedNPC);
         }
 
         // 关闭任务面板
@@ -148,8 +147,8 @@ public class MissionPanel : MonoBehaviour
     {
         if (context == null || MissionManager.Instance == null)
         { reason = "地图任务系统尚未初始化"; return false; }
-        if (!WorldMapContentRules.CanStartAction(WorldMapSession.Current, WorldMapSession.Progress,
-                context, out reason)) return false;
+        ActionAvailability availability = ActionAvailabilityRules.QueryMap(context, null, ActionDecisionContext.ForPlayer());
+        if (!availability.CanSelect) { reason = availability.Reason; return false; }
         string missionId = WorldMapContentRules.MissionIdFor(context.actionType);
         MissionData data = MissionManager.Instance.GetMissionData(missionId);
         if (data == null) { reason = "地图任务模板不存在"; return false; }
@@ -184,11 +183,30 @@ public class MissionPanel : MonoBehaviour
         return true;
     }
 
+    public void OpenSectRepairs()
+    {
+        if (UIManager.Instance == null || MissionManager.Instance == null) return;
+        UIManager.Instance.OpenPanel(missionPanel == null ? gameObject : missionPanel);
+        selectedMapContext = null;
+        selectedLocation = null;
+        selectedMissionData = null;
+        currentPage = MissionPage.Repair;
+        EnsureDynamicUI();
+        RefreshMissionMode();
+        RefreshDynamicList();
+        SetSelectedNPC(null);
+    }
+
     private void EnsureDynamicUI()
     {
         if (dynamicList != null || missionPanel == null) return;
         RectTransform container = RuntimeUIFactory.Panel(missionPanel.transform, "SectAffairs", new Vector2(0.52f, 0.08f), new Vector2(0.97f, 0.92f));
-        statusText = RuntimeUIFactory.Text(container, string.Empty, 17, 52);
+        VerticalLayoutGroup containerLayout = container.GetComponent<VerticalLayoutGroup>();
+        containerLayout.childControlWidth = true;
+        containerLayout.childControlHeight = true;
+        containerLayout.childForceExpandWidth = true;
+        statusText = RuntimeUIFactory.Text(container, string.Empty, 17, 78);
+        statusText.GetComponent<LayoutElement>().preferredHeight = -1;
         mapContextText = RuntimeUIFactory.Text(container, string.Empty, 18, 84);
         mapContextText.gameObject.SetActive(false);
         rewardArea = CreateFixedArea(container, "AwaitingRewards");
@@ -198,6 +216,9 @@ public class MissionPanel : MonoBehaviour
         AddPageTab(missionTabs, MissionPage.VillageThreat, "村庄与威胁");
         AddPageTab(missionTabs, MissionPage.Other, "其他任务");
         dynamicList = RuntimeUIFactory.ScrollContent(container, "MissionScroll");
+        VerticalLayoutGroup contentLayout = dynamicList.GetComponent<VerticalLayoutGroup>();
+        contentLayout.childControlWidth = true;
+        contentLayout.childForceExpandWidth = true;
         dynamicScrollRoot = dynamicList.parent.parent as RectTransform;
     }
 
@@ -207,7 +228,7 @@ public class MissionPanel : MonoBehaviour
         bool locationMode = selectedLocation != null;
         if (missionTabs != null) missionTabs.gameObject.SetActive(!mapMode && !locationMode);
         if (dynamicScrollRoot != null) dynamicScrollRoot.gameObject.SetActive(!mapMode);
-        if (rewardArea != null) rewardArea.gameObject.SetActive(!mapMode && !locationMode);
+        if (rewardArea != null) rewardArea.gameObject.SetActive(!mapMode);
         if (mapContextText == null) return;
         mapContextText.gameObject.SetActive(mapMode || locationMode);
         if (mapMode) mapContextText.text = FormatMapActionContext(selectedMapContext);
@@ -245,6 +266,20 @@ public class MissionPanel : MonoBehaviour
         if (dynamicList == null || MissionManager.Instance == null) return;
         ClearChildren(dynamicList);
         ClearChildren(rewardArea);
+        foreach (Mission pending in MissionManager.Instance.GetWaitingNodeMissions())
+        {
+            Mission captured = pending;
+            Button resolve = RuntimeUIFactory.Button(rewardArea, $"处理待选事项：{pending.Data.name}", 38);
+            resolve.onClick.AddListener(() =>
+            {
+                if (!MissionManager.Instance.TryOpenWaitingNode(captured))
+                {
+                    dynamicFeedback = "该事项已经处理，或任务选择面板尚未就绪。";
+                    RefreshDynamicList();
+                }
+            });
+        }
+        RefreshAwaitingRewards();
         if (selectedLocation != null)
         {
             RefreshLocationMissions();
@@ -269,6 +304,7 @@ public class MissionPanel : MonoBehaviour
         }
         else
         {
+            AddSection("传承整理", pageMissions.Where(data => data.inheritancePreparationReward > 0));
             AddSection("宗门路线", pageMissions.Where(IsRouteAction));
             AddSection("常规任务", pageMissions.Where(data => !data.isStoryAction && !data.isFacilityAction &&
                 data.threatMissionKind == ThreatMissionKind.None && !IsRouteAction(data)));
@@ -276,7 +312,10 @@ public class MissionPanel : MonoBehaviour
         }
         if (pageMissions.Count == 0)
             RuntimeUIFactory.Text(dynamicList, "当前分页暂无可用任务。", 18, 42);
+    }
 
+    private void RefreshAwaitingRewards()
+    {
         List<Mission> awaitingRewards = MissionManager.Instance.GetActiveMissions()
             .Where(item => item.State == MissionState.AwaitingReward).ToList();
         if (awaitingRewards.Count > 0)
@@ -297,10 +336,12 @@ public class MissionPanel : MonoBehaviour
     private void RefreshLocationMissions()
     {
         if (selectedLocation == null) return;
-        statusText.text = $"地点任务：{selectedLocation.name}";
+        statusText.text = $"地点任务：{selectedLocation.name}" +
+            (string.IsNullOrEmpty(dynamicFeedback) ? string.Empty : $"\n{dynamicFeedback}");
+        dynamicFeedback = null;
         List<MissionData> missions = (selectedLocation.availableMissionIds ?? new List<string>())
             .Select(MissionManager.Instance.GetMissionData)
-            .Where(data => data != null)
+            .Where(data => data != null && MissionManager.Instance.IsMissionVisible(data))
             .ToList();
         if (missions.Count == 0)
         {
@@ -339,6 +380,8 @@ public class MissionPanel : MonoBehaviour
         obj.transform.SetParent(parent, false);
         VerticalLayoutGroup layout = obj.GetComponent<VerticalLayoutGroup>();
         layout.spacing = 4;
+        layout.childControlWidth = true;
+        layout.childForceExpandWidth = true;
         layout.childForceExpandHeight = false;
         layout.childControlHeight = true;
         obj.GetComponent<ContentSizeFitter>().verticalFit = ContentSizeFitter.FitMode.PreferredSize;
@@ -349,7 +392,12 @@ public class MissionPanel : MonoBehaviour
     {
         if (parent == null) return;
         for (int i = parent.childCount - 1; i >= 0; i--)
-            Destroy(parent.GetChild(i).gameObject);
+        {
+            GameObject child = parent.GetChild(i).gameObject;
+            child.SetActive(false);
+            if (Application.isPlaying) Destroy(child);
+            else DestroyImmediate(child);
+        }
     }
 
     private static MissionPage GetMissionPage(MissionData data)
@@ -376,9 +424,9 @@ public class MissionPanel : MonoBehaviour
     private void AddMissionButton(MissionData data)
     {
         if (data == null) return;
-        string reason = GeneralLockReason(data);
-        int days = data.isFacilityAction && !data.isStoryAction && FacilityRules.UsesFixedFacilityAction(data.requiredFacility)
-            ? FacilityRules.ActionDays(data.requiredFacility) : data.needDays;
+        ActionAvailability availability = ActionAvailabilityRules.QueryMission(data, null, ActionDecisionContext.ForPlayer());
+        string reason = availability.CanSelect ? null : availability.Reason;
+        int days = availability.Duration;
         Button button = RuntimeUIFactory.Button(dynamicList, string.IsNullOrEmpty(reason)
             ? $"{data.name}　{days}天　消耗 {FormatMissionCosts(data)}" : $"{data.name}（{reason}）", 48);
         button.interactable = string.IsNullOrEmpty(reason);
@@ -388,13 +436,10 @@ public class MissionPanel : MonoBehaviour
     private static string FormatMissionCosts(MissionData data)
     {
         List<string> costs = new List<string>();
-        foreach (IGrouping<string, ItemReward> group in (data.itemCosts ?? new List<ItemReward>())
-                     .Where(item => item != null && item.count > 0 && !string.IsNullOrWhiteSpace(item.itemId))
-                     .GroupBy(item => item.itemId))
-        {
-            int count = group.Sum(item => item.count);
-            costs.Add($"{ItemDisplayName(group.Key)}×{count}");
-        }
+        if (!ActionAvailabilityRules.TryGetMissionCosts(data, out Dictionary<string, long> itemCosts, out string reason))
+            return reason;
+        foreach (KeyValuePair<string, long> cost in itemCosts)
+            costs.Add($"{ItemDisplayName(cost.Key)}×{cost.Value}");
         if (data.laborCost > 0) costs.Add($"{data.laborCost}劳动力");
         return costs.Count == 0 ? "无" : string.Join("、", costs);
     }
@@ -402,8 +447,10 @@ public class MissionPanel : MonoBehaviour
     private static string FormatMissionOutputs(MissionData data)
     {
         List<string> outputs = new List<string>();
+        if (data.inheritancePreparationReward > 0)
+            outputs.Add($"传承整理 +{data.inheritancePreparationReward}%");
         if (data.techniqueUnderstandingReward > 0f) outputs.Add($"当前主修理解 +{data.techniqueUnderstandingReward:0.#}%");
-        foreach (IGrouping<string, ItemReward> group in (data.itemRewards ?? new List<ItemReward>())
+        foreach (IGrouping<string, ItemReward> group in ActionAvailabilityRules.GetActualItemRewards(data)
                      .Where(item => item != null && item.count > 0 && !string.IsNullOrWhiteSpace(item.itemId))
                      .GroupBy(item => item.itemId))
         {
@@ -420,21 +467,8 @@ public class MissionPanel : MonoBehaviour
 
     private string GeneralLockReason(MissionData data)
     {
-        if (PlayerManager.Instance == null || WarehouseManager.Instance == null) return "系统未初始化";
-        if (!MissionManager.Instance.IsMissionVisible(data)) return "当前宗门状态未开放";
-        if (data.requiresFacility && !PlayerManager.Instance.HasFacility(data.requiredFacility))
-            return "对应宗门功能尚未开放";
-        if (data.foundingAction == FoundingActionKind.BuildRouteFacility)
-        {
-            if (PlayerManager.Instance.playerData.founding.inheritancePreparationProgress < FoundingRules.MaxUnderstanding) return "传承整理未达到100%";
-            VillageState village = PlayerManager.Instance.playerData.founding.village;
-            if (village == null || village.totalLabor - village.reservedLabor < data.laborCost) return "可用劳动力不足";
-        }
-        foreach (ItemReward cost in data.itemCosts ?? new List<ItemReward>())
-            if (WarehouseManager.Instance.GetItemCount(cost.itemId) < cost.count) return "资源不足";
-        if (data.isFacilityAction && MissionManager.Instance.GetActiveMissions().Any(m => m.Data.isFacilityAction &&
-            m.Data.requiredFacility == data.requiredFacility && (m.State == MissionState.Active || m.State == MissionState.WaitingNode))) return "设施忙碌";
-        return null;
+        ActionAvailability result = ActionAvailabilityRules.QueryMission(data, null, ActionDecisionContext.ForPlayer());
+        return result.CanSelect ? null : result.Reason;
     }
 
     private void AddSection(string title, IEnumerable<MissionData> missions)
@@ -478,10 +512,27 @@ public class MissionPanel : MonoBehaviour
         if (statusText == null || selectedMissionData == null) return;
         if (selectedNPC == null)
         {
-            statusText.text = $"已选择：{selectedMissionData.name}　请选择弟子";
+            statusText.text = $"已选择：{selectedMissionData.name}　请选择弟子\n{SelectionCostAndTime()}";
+            return;
+        }
+        ActionAvailability availability = selectedMapContext == null
+            ? ActionAvailabilityRules.QueryMission(selectedMissionData, selectedNPC, ActionDecisionContext.ForPlayer())
+            : ActionAvailabilityRules.QueryMap(selectedMapContext, selectedNPC, ActionDecisionContext.ForPlayer());
+        if (!availability.CanExecute)
+        {
+            statusText.text = $"已选择：{selectedMissionData.name}　{availability.Reason}\n{SelectionCostAndTime()}";
             return;
         }
         MissionCapabilityEvaluation evaluation = CharacterCapabilityRules.EvaluateMission(selectedMissionData, selectedNPC);
-        statusText.text = $"已选择：{selectedMissionData.name}　预计：{TierName(evaluation.tier)}　评分 {evaluation.score}";
+        statusText.text = $"已选择：{selectedMissionData.name}　预计：{TierName(evaluation.tier)}　评分 {evaluation.score}\n" +
+            $"战力 {selectedNPC.CombatPower}（修炼贡献 {CharacterCapabilityRules.CalculateCultivationCombatPower(selectedNPC)}）；派遣时锁定\n{SelectionCostAndTime()}";
+    }
+
+    private string SelectionCostAndTime()
+    {
+        int days = ActionAvailabilityRules.GetActualDuration(selectedMissionData);
+        string summary = $"占用1名弟子 {days}日，不补做原计划；消耗 {FormatMissionCosts(selectedMissionData)}";
+        return selectedMissionData.inheritancePreparationReward > 0
+            ? $"{summary}；产出 {FormatMissionOutputs(selectedMissionData)}" : summary;
     }
 }

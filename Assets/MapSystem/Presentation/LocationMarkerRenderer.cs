@@ -38,15 +38,22 @@ namespace Cultivation4X.WorldMap
             marker.SetCharacterSize(0.24f);
             marker.SetYAxisBillboard(true);
 
+            AddSelectedName(root, name, new Vector3(0f, -0.24f, 0f));
+            return root;
+        }
+
+        internal static WorldLocationMarkerView AddSelectedName(GameObject root, string name, Vector3 offset)
+        {
             GameObject nameObject = new GameObject("LocationMarkerName", typeof(TerrainLabel));
             nameObject.transform.SetParent(root.transform, false);
-            nameObject.transform.localPosition = new Vector3(0f, -0.24f, 0f);
+            nameObject.transform.localPosition = offset;
             TerrainLabel nameLabel = nameObject.GetComponent<TerrainLabel>();
             nameLabel.Set(name ?? string.Empty, new Color(0.92f, 0.91f, 0.80f, 0.96f));
-            nameLabel.SetCharacterSize(0.08f);
+            nameLabel.SetCharacterSize(0.043f);
             nameLabel.SetYAxisBillboard(true);
-            root.AddComponent<WorldLocationMarkerView>().Configure(nameLabel);
-            return root;
+            var view = root.AddComponent<WorldLocationMarkerView>();
+            view.Configure(nameLabel);
+            return view;
         }
 
         public static string MarkerSymbol(LocationType type)

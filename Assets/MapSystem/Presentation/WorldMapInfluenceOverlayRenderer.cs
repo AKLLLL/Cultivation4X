@@ -12,6 +12,11 @@ namespace Cultivation4X.WorldMap
     {
         [SerializeField] private float hexRadiusScale = 0.94f;
 
+        [SerializeField] private Texture2D territoryBackdrop;
+        [SerializeField] private Shader territoryArtShader;
+        private GameObject groundObject;
+        private Mesh groundMesh;
+        private Material groundMaterial;
         private GameObject overlayObject;
         private Mesh ownedMesh;
         private Material ownedMaterial;
@@ -27,6 +32,9 @@ namespace Cultivation4X.WorldMap
             var vertices = new List<Vector3>();
             var colors = new List<Color32>();
             var triangles = new List<int>();
+            var groundVertices = new List<Vector3>();
+            var groundColors = new List<Color32>();
+            var groundTriangles = new List<int>();
             int rendered = 0;
             foreach (CellInfluenceState influence in progress.cellInfluences)
             {
@@ -39,9 +47,30 @@ namespace Cultivation4X.WorldMap
 
                 Color fillColor = color;
                 fillColor.a *= InfluenceFillAlpha(influence.level);
+                if (territoryBackdrop != null && territoryArtShader != null && IsPlayerTerritory(influence)
+                    && cell.landform != LandformType.DeepWater && cell.landform != LandformType.ShallowWater)
+                {
+                    // Retain some biome colour and the existing influence-level border.
+                    float opacity = cell.biome == BiomeType.Grassland || cell.biome == BiomeType.TemperateForest ? 0.88f : 0.60f;
+                    MapOverlayMeshBuilder.AppendHexOverlay(map, cell, 1f, new Color(1, 1, 1, opacity),
+                        Color.clear, 0f, groundVertices, groundColors, groundTriangles);
+                    fillColor.a *= 0.25f;
+                    width *= 0.48f;
+                    color.a *= 0.60f;
+                }
                 MapOverlayMeshBuilder.AppendHexOverlay(map, cell, hexRadiusScale,
                     fillColor, color, width, vertices, colors, triangles);
                 rendered++;
+            }
+
+            groundMesh = WorldMapHexOverlayGeometry.CreateMesh("SectTerritoryGround", groundVertices, groundColors, groundTriangles);
+            if (groundMesh != null)
+            {
+                groundMaterial = new Material(territoryArtShader) { mainTexture = territoryBackdrop, renderQueue = 2499 };
+                groundMaterial.SetFloat("_Ground", 1f);
+                groundMaterial.SetInt("_ZTest", (int)UnityEngine.Rendering.CompareFunction.LessEqual);
+                groundObject = WorldMapHexOverlayGeometry.CreateObject("SectTerritoryGround", transform, groundMesh, groundMaterial);
+                groundObject.SetActive(visible);
             }
 
             OverlayCellCount = rendered;
@@ -49,6 +78,7 @@ namespace Cultivation4X.WorldMap
             if (ownedMesh == null) return;
 
             ownedMaterial = WorldMapHexOverlayGeometry.CreateVertexColorMaterial("WorldMapInfluenceOverlay", true);
+            if (groundMesh != null) ownedMaterial.renderQueue = 3050; // Between the grid and painted landmarks.
             overlayObject = WorldMapHexOverlayGeometry.CreateObject("InfluenceOverlay", transform, ownedMesh, ownedMaterial);
             overlayObject.SetActive(visible);
         }
@@ -56,11 +86,18 @@ namespace Cultivation4X.WorldMap
         public void SetVisible(bool active)
         {
             visible = active;
+            if (groundObject != null) groundObject.SetActive(active);
             if (overlayObject != null) overlayObject.SetActive(active);
         }
 
         public void Clear()
         {
+            if (groundObject != null) DestroyOwned(groundObject);
+            if (groundMesh != null) DestroyOwned(groundMesh);
+            if (groundMaterial != null) DestroyOwned(groundMaterial);
+            groundObject = null;
+            groundMesh = null;
+            groundMaterial = null;
             if (overlayObject != null) DestroyOwned(overlayObject);
             if (ownedMesh != null) DestroyOwned(ownedMesh);
             if (ownedMaterial != null) DestroyOwned(ownedMaterial);
@@ -69,6 +106,10 @@ namespace Cultivation4X.WorldMap
             ownedMaterial = null;
             OverlayCellCount = 0;
         }
+
+        internal static bool IsPlayerTerritory(CellInfluenceState influence) =>
+            influence != null && influence.level != InfluenceLevel.None &&
+            influence.controllerSectId == WorldMapProgressRules.PlayerSectOwnerId;
 
         private static float InfluenceFillAlpha(InfluenceLevel level)
         {

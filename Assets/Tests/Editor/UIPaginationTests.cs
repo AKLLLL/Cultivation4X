@@ -211,7 +211,7 @@ public class UIPaginationTests
         GameObject owner = Track(new GameObject("FoundingPaginationTest"));
         FoundingPanel founding = owner.AddComponent<FoundingPanel>();
         typeof(FoundingPanel).GetMethod("Awake", InstanceFlags).Invoke(founding, null);
-        HashSet<string> selected = (HashSet<string>)typeof(FoundingPanel)
+        ICollection<string> selected = (ICollection<string>)typeof(FoundingPanel)
             .GetField("selectedCandidateIds", InstanceFlags).GetValue(founding);
         selected.Add("candidate-a");
 

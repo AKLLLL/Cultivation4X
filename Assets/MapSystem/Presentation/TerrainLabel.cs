@@ -88,6 +88,11 @@ namespace Cultivation4X.WorldMap
             }
             if (yAxisBillboard)
             {
+                if (camera.orthographic && camera.transform.forward.y < -0.999f)
+                {
+                    transform.rotation = camera.transform.rotation;
+                    return;
+                }
                 Vector3 lookPosition = camera.transform.position - transform.position;
                 lookPosition.y = 0f;
                 transform.localScale = Vector3.one;

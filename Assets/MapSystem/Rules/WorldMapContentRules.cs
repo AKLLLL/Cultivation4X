@@ -103,7 +103,8 @@ namespace Cultivation4X.WorldMap
             if (spring == null) { reason = "灵泉候选缺失"; return false; }
             int currentSpringCell = replacements.TryGetValue(spring, out int moved) ? moved : spring.cellIndex;
             occupied.Remove(currentSpringCell);
-            if (HexCoord.Distance(map.cells[baseCellIndex].coord, map.cells[currentSpringCell].coord) != 1)
+            if (map.generationSettings?.singleMountain != true &&
+                HexCoord.Distance(map.cells[baseCellIndex].coord, map.cells[currentSpringCell].coord) != 1)
             {
                 List<int> neighbors = map.GetNeighborIndices(baseCellIndex)
                     .OrderByDescending(index => IsPreferredContentCell(map.cells[index]))
@@ -146,6 +147,8 @@ namespace Cultivation4X.WorldMap
             foreach (MapSiteData site in progress.mapSites.Where(IsCandidate))
             {
                 if (site.revealState != MapContentRevealState.Hidden) continue;
+                if (map.generationSettings?.singleMountain == true && site.siteType == MapSiteType.BeastLair)
+                    continue; // 兽群征兆只报告年度风险，地点坐标由亲自探查揭示。
                 // V1 测试闭环：立宗后直接提供四类远方内容的准确匿名线索。
                 if (hasSectBase && FoundingHintTypes.Contains(site.siteType))
                 {
@@ -175,6 +178,9 @@ namespace Cultivation4X.WorldMap
             MapMissionContext context, out string reason)
         {
             if (context == null) { reason = "地图任务上下文缺失"; return false; }
+            if (map?.generationSettings?.singleMountain == true &&
+                (context.actionType == MapActionType.ClearBeastLair || context.actionType == MapActionType.Explore))
+            { reason = "请点名派遣修炼者前往现场"; return false; }
             if (context.actionType == MapActionType.Explore)
                 return CanExplore(map, progress, context.targetCellIndex, out reason);
             MapSiteData site = FindSite(progress, context.targetSiteId);
@@ -345,7 +351,7 @@ namespace Cultivation4X.WorldMap
                                 site.availableActionIds.Count > 0);
         }
 
-        private static MapSiteData CreateCandidate(MapSiteType type, int cellIndex)
+        internal static MapSiteData CreateCandidate(MapSiteType type, int cellIndex)
         {
             MapSiteData site = new MapSiteData
             {

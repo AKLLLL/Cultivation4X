@@ -49,6 +49,7 @@ public class FounderCandidateData
 [Serializable]
 public class VillageState
 {
+    public VillageEconomyState economy;
     public string villageId = "qingshi_village";
     public string displayName = "青石村";
     public int population = 100;
@@ -66,6 +67,9 @@ public class FoundingState
     /// <summary>宗门是否已经真实成立（选址完成即成立）。真实状态，不与流程阶段 stage 强绑定。</summary>
     public bool sectCreated;
     public bool completed;
+    public int firstLaborDeliveryDay = -1;
+    public int firstGrowthAppliedDay = -1;
+    public string firstGrowthAppliedCharacterId;
     public FoundingStage stage;
     public int candidateSeed;
     public int worldSeed;
@@ -110,6 +114,7 @@ public class FoundingCatalogData
 
 public static class FoundingRules
 {
+    internal const string HerbApprenticeFeature = "herb_apprentice";
     public const int MaxUnderstanding = 100;
     public const int TechniqueMilestone = 50;
     public const int VillageFamiliarRelation = 20;
@@ -160,6 +165,7 @@ public static class FoundingRules
         }
 
         string[] personalities = { "cautious", "reckless", "kind", "selfish", "diligent", "lazy", "loyal", "ambitious" };
+        var ordinaryFeatures = Catalog.features.Where(feature => feature.id != HerbApprenticeFeature).ToList();
         List<FounderCandidateData> result = new List<FounderCandidateData>();
         for (int i = 0; i < 10; i++)
         {
@@ -177,9 +183,10 @@ public static class FoundingRules
                 physique = random.Next(5, 21),
                 spiritRoot = spiritRoot,
                 personalityTraitId = personalities[random.Next(personalities.Length)],
-                initialFeatureId = Catalog.features.Count == 0 ? null : Catalog.features[random.Next(Catalog.features.Count)].id
+                initialFeatureId = ordinaryFeatures.Count == 0 ? null : ordinaryFeatures[random.Next(ordinaryFeatures.Count)].id
             });
         }
+        result[random.Next(result.Count)].initialFeatureId = HerbApprenticeFeature;
         return result;
     }
 

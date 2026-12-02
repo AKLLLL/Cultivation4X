@@ -123,6 +123,15 @@ namespace Cultivation4X.WorldMap
                     }
                 }
             };
+            if (map.generationSettings?.singleMountain == true)
+            {
+                location.availableActions.Clear();
+                location.availableActions.Add(new LocationAction
+                {
+                    id = "village_orders", actionType = LocationActionType.ManageVillage,
+                    displayName = "安排村务", available = true
+                });
+            }
             map.locations[location.id] = location;
             cell.locationId = location.id;
             return location;
@@ -312,6 +321,26 @@ namespace Cultivation4X.WorldMap
                 case MapSiteType.Ruin: return "遗迹";
                 default: return "未知地点";
             }
+        }
+
+        // 开局一环要容下宗门灵泉、青石村与一块受控空地。检查时不移动或揭示地图内容。
+        internal static bool CanFoundFlatSect(WorldMap map, WorldMapProgressState progress, int cellIndex)
+        {
+            if (progress == null || !WorldMapProgressRules.IsValidCell(map, cellIndex) ||
+                !map.cells[cellIndex].isBuildable ||
+                SectFunctionalZoneRules.HasConflictingContent(map, progress, cellIndex)) return false;
+            return map.GetNeighborIndices(cellIndex).Count(index =>
+                map.cells[index].landform != LandformType.Mountain &&
+                IsVacantOpeningPlot(map, progress, index)) >= 3;
+        }
+
+        internal static bool IsVacantOpeningPlot(WorldMap map, WorldMapProgressState progress, int index)
+        {
+            WorldCell cell = map.cells[index];
+            return cell != null && cell.isBuildable && cell.landform != LandformType.DeepWater &&
+                   cell.landform != LandformType.ShallowWater &&
+                   SectFunctionalZoneRules.GetZone(progress, index) == null &&
+                   !SectFunctionalZoneRules.HasConflictingContent(map, progress, index);
         }
 
         private static int SelectStarterVillageCell(WorldMap map, int sectCellIndex,

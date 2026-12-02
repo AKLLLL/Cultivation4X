@@ -17,7 +17,7 @@ public class FoundingPanel : MonoBehaviour
     private GameObject blocker;
     private TMP_InputField sectNameInput;
     private TMP_Text sectConfirmationFeedback;
-    private readonly HashSet<string> selectedCandidateIds = new HashSet<string>();
+    private readonly List<string> selectedCandidateIds = new List<string>();
     private int candidatePage;
 
     private static readonly string[] RepairMissionIds =
@@ -56,6 +56,9 @@ public class FoundingPanel : MonoBehaviour
         launcher.onClick.AddListener(Open);
 
         panel = RuntimeUIFactory.Panel(transform, "Founding", new Vector2(0.08f, 0.05f), new Vector2(0.92f, 0.95f));
+        var panelLayout = panel.GetComponent<VerticalLayoutGroup>();
+        panelLayout.childControlWidth = panelLayout.childControlHeight = true;
+        panelLayout.childForceExpandWidth = true;
         content = CreateScrollContent(panel);
         candidateTabs = RuntimeUIFactory.TabBar(content, "CandidateTabs");
         AddCandidateTab(candidateTabs, "前五名", 0);
@@ -157,13 +160,20 @@ public class FoundingPanel : MonoBehaviour
 
     private void ShowCandidates(FoundingState state)
     {
-        RuntimeUIFactory.Text(content, "三个少年与古修洞府", 32, 50);
-        RuntimeUIFactory.Text(content, "十名同行少年在山中发现一座破败洞府。选择三人作为最初的核心弟子。", 19, 60);
+        bool village = MountainOrders.IsMountain;
+        RuntimeUIFactory.Text(content, village ? "选定建寨人手" : "选择三名真传", 32, 50);
+        RuntimeUIFactory.Text(content, village
+            ? "先选村长，再选两位同行的修炼者。三人均已开窍，将带领村民进山建寨。"
+            : "十名少年从青石村结伴入山。选择三名真传，一同开宗立派。", 19, 60);
         candidateTabs.gameObject.SetActive(true);
         candidateFooter.gameObject.SetActive(true);
-        candidateSelectionText.text = $"已选择 {selectedCandidateIds.Count}/3";
+        string chiefId = selectedCandidateIds.FirstOrDefault();
+        string chiefName = state.candidates.FirstOrDefault(person => person.candidateId == chiefId)?.displayName;
+        candidateSelectionText.text = village
+            ? $"村长　{chiefName ?? "待选"}　　 已选 {selectedCandidateIds.Count}/3"
+            : $"已选择 {selectedCandidateIds.Count}/3";
         candidateConfirmButton.GetComponentInChildren<TMP_Text>().text =
-            selectedCandidateIds.Count == 3 ? "确认三名核心弟子" : "请选择三名弟子";
+            village ? "确认建寨人选" : selectedCandidateIds.Count == 3 ? "确认三名真传" : "请选择三名真传";
         candidateConfirmButton.interactable = selectedCandidateIds.Count == 3;
         RefreshCandidateTabs();
 
@@ -171,11 +181,15 @@ public class FoundingPanel : MonoBehaviour
         {
             string personality = TraitDatabase.Instance?.Get(candidate.personalityTraitId)?.displayName ?? candidate.personalityTraitId;
             FoundingFeatureDefinition feature = FoundingRules.GetFeature(candidate.initialFeatureId);
+            string featureText = feature?.name ?? candidate.initialFeatureId;
+            if (feature?.id == FoundingRules.HerbApprenticeFeature)
+                featureText += " · " + feature.description;
             string marker = selectedCandidateIds.Contains(candidate.candidateId) ? "【已选】" : string.Empty;
+            if (village && candidate.candidateId == chiefId) marker = "【村长】";
             Button button = RuntimeUIFactory.Button(content,
                 $"{marker}{candidate.displayName}　{candidate.age}岁　灵根：{FoundingRules.SpiritRootName(candidate.spiritRoot?.quality ?? SpiritRootQuality.Medium)}\n" +
                 $"战力 {CharacterCapabilityRules.CalculateCandidateCombatPower(candidate)}　力量{candidate.attack} 智{candidate.intelligence} 敏{candidate.agility} 体{candidate.physique}\n" +
-                $"悟{candidate.comprehension}　战斗悟性{candidate.combatComprehension}　性格：{personality}　特点：{feature?.name ?? candidate.initialFeatureId}",
+                $"悟{candidate.comprehension}　战斗悟性{candidate.combatComprehension}　性格：{personality}　特点：{featureText}",
                 68);
             button.onClick.AddListener(() =>
             {
@@ -242,6 +256,7 @@ public class FoundingPanel : MonoBehaviour
         obj.transform.SetParent(parent, false);
         VerticalLayoutGroup layout = obj.GetComponent<VerticalLayoutGroup>();
         layout.spacing = 5;
+        layout.childControlWidth = layout.childForceExpandWidth = true;
         layout.childForceExpandHeight = false;
         layout.childControlHeight = true;
         obj.GetComponent<ContentSizeFitter>().verticalFit = ContentSizeFitter.FitMode.PreferredSize;
@@ -252,8 +267,10 @@ public class FoundingPanel : MonoBehaviour
 
     private void ShowTechniques()
     {
-        RuntimeUIFactory.Text(content, "选择古修传承", 32, 50);
-        RuntimeUIFactory.Text(content, "洞府石壁中留下三道完整传承。此选择决定宗门最初的发展方向，确认后不可更改。", 19, 62);
+        bool village = MountainOrders.IsMountain;
+        RuntimeUIFactory.Text(content, village ? "选择初始功法" : "选择古修传承", 32, 50);
+        RuntimeUIFactory.Text(content, village ? "为三名建寨修炼者选定初始功法。"
+            : "洞府石壁中留下三道完整传承。此选择决定宗门最初的发展方向，确认后不可更改。", 19, 62);
         foreach (TechniqueDefinition technique in TechniqueRules.Catalog.techniques.Where(item => item.category == TechniqueCategory.Main))
         {
             string tags = string.Join("、", (technique.tags ?? new List<string>()).Select(FoundingRules.TechniqueTagName));
@@ -269,27 +286,34 @@ public class FoundingPanel : MonoBehaviour
 
     private void ShowSectConfirmation(FoundingState state)
     {
+        bool village = MountainOrders.IsMountain;
         TechniqueDefinition technique = FoundingRules.GetTechnique(state.selectedTechniqueId);
         Cultivation4X.WorldMap.WorldMap map = Cultivation4X.WorldMap.WorldMapSession.Current;
         Cultivation4X.WorldMap.WorldCell cell = map?.cells != null &&
             state.selectedWorldCellIndex >= 0 && state.selectedWorldCellIndex < map.cells.Length
                 ? map.cells[state.selectedWorldCellIndex]
                 : null;
-        string location = cell == null
-            ? "无效"
+        string location = state.selectedWorldCellIndex == -1
+            ? (village ? "尚未选择村中心" : "尚未选址，确认后前往世界地图选择")
+            : cell == null ? "无效（位置数据异常）"
             : $"{cell.coord.col},{cell.coord.row}　" +
               $"{Cultivation4X.WorldMap.WorldMapCellDetailsFormatter.LandformLabel(cell.landform)}/" +
               $"{Cultivation4X.WorldMap.WorldMapCellDetailsFormatter.BiomeLabel(cell.biome)}";
-        RuntimeUIFactory.Text(content, "确认建立宗门", 32, 50);
+        string[] names = state.selectedFounderIds.Select(id =>
+            state.candidates.FirstOrDefault(candidate => candidate.candidateId == id)?.displayName ?? id).ToArray();
+        string people = village ? $"村长　{names.FirstOrDefault()}　　同行修炼者　{string.Join("、", names.Skip(1))}"
+            : $"真传弟子：{string.Join("、", names)}";
+        RuntimeUIFactory.Text(content, village ? "为村寨命名" : "确认建立宗门", 32, 50);
         RuntimeUIFactory.Text(content,
             $"落点：{location}\n" +
-            $"核心弟子：{string.Join("、", state.selectedFounderIds.Select(id => state.candidates.FirstOrDefault(candidate => candidate.candidateId == id)?.displayName ?? id))}\n" +
+            people + "\n" +
             $"初始功法：{technique?.name ?? "无效"}",
             19, 94);
-        sectNameInput = CreateSectNameInput(content, "青云宗");
+        sectNameInput = CreateSectNameInput(content, village ? "青溪寨" : "青云宗");
         sectConfirmationFeedback = RuntimeUIFactory.Text(content,
-            "宗门名称为 2–12 个字符，确认后弟子与功法不可更改。", 17, 42);
-        Button confirm = RuntimeUIFactory.Button(content, "确认建立宗门", 46);
+            village ? "寨名需为 2–12 个字符。下一步在山图上选择村中心的位置。"
+                : "宗门名称为 2–12 个字符，确认后弟子与功法不可更改。", 17, 42);
+        Button confirm = RuntimeUIFactory.Button(content, village ? "前往山中选址" : "确认建立宗门", 46);
         confirm.onClick.AddListener(() =>
         {
             if (PlayerManager.Instance == null) return;
@@ -300,7 +324,7 @@ public class FoundingPanel : MonoBehaviour
                 return;
             }
             CloseManagedPanel();
-            SectWorldInterface.Instance?.OpenSectBrief();
+            if (!village) SectWorldInterface.Instance?.OpenSectBrief();
         });
     }
 
@@ -329,11 +353,22 @@ public class FoundingPanel : MonoBehaviour
 
     private void ShowCave(FoundingState state)
     {
+        if (MountainOrders.IsMountain)
+        {
+            RuntimeUIFactory.Text(content, PlayerManager.Instance.playerData.sectName, 32, 50);
+            string chiefId = state.village?.economy?.chiefId;
+            string chief = string.IsNullOrEmpty(chiefId) ? null : NPCManager.Instance?.GetRuntime(chiefId)?.Character.displayName;
+            RuntimeUIFactory.Text(content, $"村长　{chief}\n村民　{state.village.population} 人", 19, 70);
+            RuntimeUIFactory.Button(content, "返回山图", 42).onClick.AddListener(CloseManagedPanel);
+            return;
+        }
         TechniqueDefinition technique = FoundingRules.GetTechnique(state.selectedTechniqueId);
-        RuntimeUIFactory.Text(content, state.completed ? "宗门初立" : "破败洞府", 32, 50);
+        RuntimeUIFactory.Text(content, "在青石村立足", 32, 50);
         string tags = technique == null ? "无" : string.Join("、", (technique.tags ?? new List<string>()).Select(FoundingRules.TechniqueTagName));
         RuntimeUIFactory.Text(content,
-            $"传承：{technique?.name ?? "无效传承"}　整理进度 {state.inheritancePreparationProgress}%\n标签：{tags}\n长期功法推演将在正式立宗后独立进行。\n所有行动请前往“宗门事务”。",
+            $"传承：{technique?.name ?? "无效传承"}　标签：{tags}\n" +
+            (state.completed ? "在青石村立足已完成，可继续修炼与经营。\n" : "发展目标：供给到账、修复聚灵阵、应用成长、恢复村庄合作。\n") +
+            "传承整理与路线设施是可选后续内容，不是本阶段门槛。",
             19, 102);
 
         RuntimeUIFactory.Text(content, "核心弟子", 24, 38);
@@ -356,8 +391,8 @@ public class FoundingPanel : MonoBehaviour
         RuntimeUIFactory.Text(content,
             $"人口 {village.population}　关系 {village.relation}/100（{VillageRelationName(village.relation)}）　劳动力 {village.totalLabor - village.reservedLabor}/{village.totalLabor}",
             18, 42);
-        RuntimeUIFactory.Text(content, state.completed ? "立宗完成：常规任务已由宗门事务按声望开放。" :
-            "完成修复、功法理解与路线建设后，即可建立宗门。", 18, 42);
+        RuntimeUIFactory.Text(content,
+            "宗门已经成立。前往宗门概况查看发展目标，或从地图地点进入已有任务。", 18, 42);
         Button close = RuntimeUIFactory.Button(content, "收起", 42);
         close.onClick.AddListener(CloseManagedPanel);
     }
@@ -425,6 +460,8 @@ public class FoundingPanel : MonoBehaviour
         VerticalLayoutGroup layout = contentObject.GetComponent<VerticalLayoutGroup>();
         layout.padding = new RectOffset(12, 12, 10, 10);
         layout.spacing = 7;
+        layout.childControlWidth = layout.childControlHeight = true;
+        layout.childForceExpandWidth = true;
         layout.childForceExpandHeight = false;
         contentObject.GetComponent<ContentSizeFitter>().verticalFit = ContentSizeFitter.FitMode.PreferredSize;
 

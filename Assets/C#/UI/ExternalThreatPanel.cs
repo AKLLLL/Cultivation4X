@@ -58,7 +58,7 @@ public class ExternalThreatPanel : MonoBehaviour
         AddPageTab(tabs, ThreatPage.Participants, "参战弟子");
         AddPageTab(tabs, ThreatPage.Plan, "处理方案");
         content = RuntimeUIFactory.ScrollContent(panel, "ThreatScroll");
-        confirm = RuntimeUIFactory.Button(panel, "确认执行方案", 48);
+        confirm = RuntimeUIFactory.Button(panel, "确认安排当天应对", 48);
         confirm.onClick.AddListener(ResolveSelectedPlan);
         Button close = RuntimeUIFactory.Button(panel, "关闭");
         close.onClick.AddListener(Close);
@@ -69,12 +69,16 @@ public class ExternalThreatPanel : MonoBehaviour
     private void Start()
     {
         if (PlayerManager.Instance != null) PlayerManager.Instance.OnFoundingChanged += Refresh;
+        if (WarehouseManager.Instance != null) WarehouseManager.Instance.OnInventoryChanged += Refresh;
+        if (TimeManager.Instance != null) TimeManager.Instance.OnDayPassed += OnDayPassed;
         Refresh();
     }
 
     private void OnDestroy()
     {
         if (PlayerManager.Instance != null) PlayerManager.Instance.OnFoundingChanged -= Refresh;
+        if (WarehouseManager.Instance != null) WarehouseManager.Instance.OnInventoryChanged -= Refresh;
+        if (TimeManager.Instance != null) TimeManager.Instance.OnDayPassed -= OnDayPassed;
         if (Instance == this) Instance = null;
     }
 
@@ -82,11 +86,13 @@ public class ExternalThreatPanel : MonoBehaviour
     {
         ActiveThreatState threat = ExternalThreatRules.GetState();
         bool visible = threat != null &&
-            (threat.status == ExternalThreatStatus.Active || threat.status == ExternalThreatStatus.Resolved);
+            (threat.status == ExternalThreatStatus.Scheduled || threat.status == ExternalThreatStatus.Active ||
+             threat.status == ExternalThreatStatus.Resolved);
         if (visible)
         {
             launcher.GetComponentInChildren<TMP_Text>().text =
-                threat.status == ExternalThreatStatus.Resolved ? "上次威胁记录" : "外部威胁：青石村";
+                threat.status == ExternalThreatStatus.Resolved ? "上次威胁记录" :
+                threat.status == ExternalThreatStatus.Scheduled ? "威胁预警：青石村" : "外部威胁：青石村";
             if (!launcher.gameObject.activeSelf) launcher.gameObject.SetActive(true);
         }
         else if (launcher.gameObject.activeSelf)
@@ -124,6 +130,8 @@ public class ExternalThreatPanel : MonoBehaviour
 
     private void CloseInternal() => panel.gameObject.SetActive(false);
 
+    private void OnDayPassed(int _) => Refresh();
+
     private void Refresh()
     {
         if (content == null) return;
@@ -145,11 +153,22 @@ public class ExternalThreatPanel : MonoBehaviour
             ShowResolution(threat, definition);
             return;
         }
-        if (threat.status != ExternalThreatStatus.Active)
+        if (threat.status != ExternalThreatStatus.Active && threat.status != ExternalThreatStatus.Scheduled)
         {
             RuntimeUIFactory.Text(content, "村民尚未确认威胁的具体方向。", 18, 60);
             status.text = string.Empty;
             confirm.gameObject.SetActive(false);
+            return;
+        }
+
+        bool investigating = ExternalThreatRules.IsInvestigationRunning();
+        if (threat.responseDay >= 0)
+        {
+            status.text = $"已安排第 {threat.responseDay} 天{PlanName(threat.selectedPlan)}；参战者占用当天，日结后查看结果。";
+            confirm.gameObject.SetActive(false);
+            if (currentPage == ThreatPage.Intelligence) ShowIntelligence(threat, definition);
+            else if (currentPage == ThreatPage.Investigation) ShowInvestigation(threat, definition, investigating);
+            else ShowSubmittedResponse(threat, definition);
             return;
         }
 
@@ -158,9 +177,11 @@ public class ExternalThreatPanel : MonoBehaviour
             NPCRuntime npc = NPCManager.Instance?.GetRuntime(id);
             return npc == null || !npc.CanDispatch();
         });
-        bool investigating = ExternalThreatRules.IsInvestigationRunning();
-        status.text = investigating ? "调查正在进行；仍可直接选择处理方案，当前情报不足会带来风险。" :
-            threat.intelligence >= 100 ? "情报完整，可查看确定性结果预览。" : "可继续调查，也可承担未知风险立即应对。";
+        status.text = threat.status == ExternalThreatStatus.Scheduled
+            ? $"预计第 {threat.scheduledDay} 天兽群逼近。现在可调查、补足材料并修炼，逼近后安排应对。"
+            : investigating ? "调查正在进行；仍可安排其他弟子应对，执行前将使用最新情报。" :
+              threat.intelligence >= 100 ? "情报完整。确认方案后在当日日结应对，参战占用当天。" :
+              "可继续调查，或按当前情报安排当日应对。参战占用当天。";
         confirm.gameObject.SetActive(false);
 
         if (currentPage == ThreatPage.Intelligence)
@@ -206,7 +227,8 @@ public class ExternalThreatPanel : MonoBehaviour
             NPCRuntime captured = npc;
             bool selected = selectedIds.Contains(npc.CharacterId);
             Button participant = RuntimeUIFactory.Button(content,
-                $"{(selected ? "●" : "○")} {Name(npc)}　战力 {CharacterCapabilityRules.CalculateCombatPower(npc)}", 44);
+                $"{(selected ? "●" : "○")} {Name(npc)}　战力 {CharacterCapabilityRules.CalculateCombatPower(npc)}" +
+                $"（修炼贡献 {CharacterCapabilityRules.CalculateCultivationCombatPower(npc)}）", 44);
             participant.onClick.AddListener(() => ToggleParticipant(captured.CharacterId));
         }
         if (!IdleLivingNpcs().Any())
@@ -216,24 +238,57 @@ public class ExternalThreatPanel : MonoBehaviour
     private void ShowPlans(ActiveThreatState threat, ExternalThreatDefinition definition)
     {
         RuntimeUIFactory.Text(content, "处理方案", 20, 36);
+        RuntimeUIFactory.Text(content, "参战占用当天。确认后不可撤销；防御材料在实际执行时扣除，届时缺料或人员失效会取消整条安排。", 17, 68);
         AddPlanButton(CombatPlanType.HeadOn, "正面迎击｜准备修正 1.00");
         AddPlanButton(CombatPlanType.SimpleDefense,
-            $"简单防御｜消耗基础材料×{definition.defenseMaterialCost}");
+            $"简单防御｜预计基础材料×{definition.defenseMaterialCost}，尚未扣除");
         AddPlanButton(CombatPlanType.RetreatToCave, "退守洞府｜人口-10 / 劳动力-20 / 关系-20");
 
-        if (threat.intelligence >= 100)
-        {
-            CombatResolution preview = ExternalThreatRules.Preview(SelectedNpcs(), selectedPlan);
-            string previewText = selectedPlan == CombatPlanType.RetreatToCave ? "预览：退守洞府，不进行战斗。" :
-                preview == null ? "预览：请先选择1至3名弟子。" :
-                $"确定性预览：队伍战力 {preview.partyPower}，第一次交手比值 {preview.firstExchangeRatio:0.00}，" +
-                $"最终比值 {preview.finalRatio:0.00}，结果 {ExternalThreatRules.ResultName(preview.resultTier)}" +
-                (preview.retreatAttempted ? $"，撤退{(preview.retreatSucceeded ? "成功" : "失败")}" : string.Empty);
-            RuntimeUIFactory.Text(content, previewText, 18, 70);
-        }
+        RuntimeUIFactory.Text(content, PreparationStatus(definition, selectedPlan), 17, 48);
+        RuntimeUIFactory.Text(content, PreviewText(SelectedNpcs(), selectedPlan), 18, 70);
 
         confirm.gameObject.SetActive(true);
-        confirm.interactable = ExternalThreatRules.CanRespond(SelectedNpcs(), selectedPlan, out _);
+        confirm.interactable = ExternalThreatRules.CanRespond(SelectedNpcs(), selectedPlan, out string reason);
+        if (!confirm.interactable) RuntimeUIFactory.Text(content,
+            threat.status == ExternalThreatStatus.Scheduled ? "兽群尚未逼近，可先调查和备料；激活后才能安排当天应对。" : reason,
+            17, 48);
+    }
+
+    private void ShowSubmittedResponse(ActiveThreatState threat, ExternalThreatDefinition definition)
+    {
+        RuntimeUIFactory.Text(content, $"已安排：第 {threat.responseDay} 天 · {PlanName(threat.selectedPlan)}", 22, 42);
+        foreach (string id in threat.selectedCharacterIds)
+        {
+            NPCRuntime npc = NPCManager.Instance?.GetRuntime(id);
+            RuntimeUIFactory.Text(content, npc == null ? $"人员引用失效：{id}" :
+                $"{Name(npc)} · 占用当天 · 战力 {npc.CombatPower}（修炼贡献 {CharacterCapabilityRules.CalculateCultivationCombatPower(npc)}）",
+                18, 42);
+        }
+        if (threat.selectedPlan == CombatPlanType.RetreatToCave)
+            RuntimeUIFactory.Text(content, "退守不占用弟子、没有防御材料费用，日结后需恢复村庄关系与劳力。", 18, 70);
+        else
+            RuntimeUIFactory.Text(content, "安排已确认，不可撤销。人员失效或材料不足会整条取消；当天仍用于准备，不补做修炼。", 18, 70);
+        RuntimeUIFactory.Text(content, PreparationStatus(definition, threat.selectedPlan), 18, 52);
+        RuntimeUIFactory.Text(content, PreviewText(threat.selectedCharacterIds.Select(id => NPCManager.Instance?.GetRuntime(id)),
+            threat.selectedPlan), 18, 70);
+    }
+
+    private static string PreparationStatus(ExternalThreatDefinition definition, CombatPlanType plan)
+    {
+        if (plan != CombatPlanType.SimpleDefense) return "本方案无防御材料费用。";
+        int available = WarehouseManager.Instance?.GetItemCount(FacilityRules.BasicMaterialId) ?? 0;
+        return $"预计消耗基础材料×{definition.defenseMaterialCost}，尚未扣除。当前库存 {available}，" +
+            (available >= definition.defenseMaterialCost ? "材料充足；执行前仍需保留所需数量。" : "材料不足，需在日结前补足。");
+    }
+
+    private static string PreviewText(IEnumerable<NPCRuntime> participants, CombatPlanType plan)
+    {
+        if (plan == CombatPlanType.RetreatToCave) return "预计：退守洞府，不进行战斗。";
+        CombatResolution preview = ExternalThreatRules.Preview(participants, plan);
+        if (preview == null) return "预计结果：参战人员需完整、空闲且健康。";
+        return $"按当前能力与情报预计：队伍战力 {preview.partyPower}，{ExternalThreatRules.ResultName(preview.resultTier)}" +
+            (preview.retreatAttempted ? $"，撤退{(preview.retreatSucceeded ? "成功" : "失败")}" : string.Empty) +
+            "。实际结果以执行时的人员、情报和材料为准。";
     }
 
     private void AddPageTab(Transform tabs, ThreatPage page, string label)
@@ -263,7 +318,9 @@ public class ExternalThreatPanel : MonoBehaviour
     {
         StringBuilder text = new StringBuilder();
         text.AppendLine(definition.name);
-        text.AppendLine($"情报 {threat.intelligence}/100　下次冲击：第 {threat.nextRaidDay} 天");
+        text.AppendLine(threat.status == ExternalThreatStatus.Scheduled
+            ? $"情报 {threat.intelligence}/100　预警：第 {threat.scheduledDay} 天兽群逼近"
+            : $"情报 {threat.intelligence}/100　下次冲击：第 {threat.nextRaidDay} 天");
         text.AppendLine(threat.intelligence >= 25 ? $"敌人类型：{definition.enemyType}" : "敌人类型：尚未确认");
         if (threat.intelligence >= 50)
             text.AppendLine($"威胁战力：{definition.threatPower}　我方取得先手修正 1.10");
@@ -281,8 +338,8 @@ public class ExternalThreatPanel : MonoBehaviour
         ThreatResolutionRecord record = threat.resolution;
         if (record == null)
         {
-            RuntimeUIFactory.Text(content, $"{definition.name}\n威胁已解决，但没有可展示的结算记录。", 18, 80);
-            status.text = string.Empty;
+            RuntimeUIFactory.Text(content, $"{definition.name}\n提前清理兽巢，已预防本次威胁。村庄关系与劳力仍需维持。", 18, 80);
+            status.text = "威胁已提前预防。";
             return;
         }
         status.text = "该威胁已经永久解决。";
@@ -345,9 +402,9 @@ public class ExternalThreatPanel : MonoBehaviour
 
     private void ResolveSelectedPlan()
     {
-        ThreatResolutionRecord record = ExternalThreatRules.ResolveThreat(SelectedNpcs(), selectedPlan, out string reason);
-        status.text = record == null ? reason : record.narrative;
+        bool submitted = ExternalThreatRules.TrySubmitResponse(SelectedNpcs(), selectedPlan, out string reason);
         Refresh();
+        if (!submitted) status.text = reason;
     }
 
     private IEnumerable<NPCRuntime> IdleLivingNpcs() =>

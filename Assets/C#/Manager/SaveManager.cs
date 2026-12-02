@@ -18,13 +18,33 @@ public class SaveManager : MonoBehaviour
 {
     public static SaveManager Instance { get; private set; }
     private bool lastLoadFailedWithVersionMismatch;
+    private bool isRestoringState;
+    public bool IsRestoringState => isRestoringState;
     public bool IsInitializationComplete { get; private set; }
     public bool LoadedExistingSave { get; private set; }
     public bool InitializationFailed { get; private set; }
     public bool HasGameSession { get; private set; }
     public event Action<bool> OnInitializationCompleted;
     private const string SaveFileName = "cultivation4x-save.json";
-    private string SavePath => Path.Combine(Application.persistentDataPath, SaveFileName);
+    private string SavePath => Path.Combine(SaveDirectory, SaveFileName);
+#if UNITY_EDITOR
+    internal string EditorSaveDirectory { private get; set; }
+#endif
+    private string SaveDirectory
+    {
+        get
+        {
+#if UNITY_EDITOR
+            if (!string.IsNullOrEmpty(EditorSaveDirectory)) return EditorSaveDirectory;
+            if (Application.isBatchMode)
+            {
+                string isolated = Environment.GetEnvironmentVariable("CULTIVATION4X_TEST_SAVE_DIR");
+                if (!string.IsNullOrWhiteSpace(isolated) && Path.IsPathRooted(isolated)) return isolated;
+            }
+#endif
+            return Application.persistentDataPath;
+        }
+    }
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
     private static void Bootstrap()
@@ -59,9 +79,10 @@ public class SaveManager : MonoBehaviour
             }
             else if (lastLoadFailedWithVersionMismatch)
             {
-                Debug.LogWarning("检测到旧版本存档，将自动舍弃并创建新档");
+                Debug.LogWarning("旧版存档不能载入，请从主菜单建立新档。");
                 LoadedExistingSave = false;
-                InitializationFailed = !InitializeNewGame();
+                InitializationFailed = false;
+                HasGameSession = false;
             }
             else
             {
@@ -97,12 +118,14 @@ public class SaveManager : MonoBehaviour
         {
             int seed = unchecked(Environment.TickCount ^ DateTime.UtcNow.Millisecond);
             TimeManager.Instance?.ResetForNewGame();
-            PlayerManager.Instance?.InitializeNewFoundingGame(seed);
+            PlayerManager.Instance?.InitializeFoundingGame(MapGenerationSettings.ForSectOpening(seed));
             NPCManager.Instance?.ClearCharacters();
             if (WarehouseManager.Instance != null) WarehouseManager.Instance.warehouseData = new WarehouseData();
+            MissionManager.Instance?.RestoreMissions(null);
+            EventManager.Instance?.RestoreState(null, null, seed, 0);
             MissionManager.Instance?.RestoreDailyCandidates(TimeManager.Instance == null ? 0 : TimeManager.Instance.CurrentDay,
                 new System.Collections.Generic.List<string>());
-            Save();
+            if (!TrySave(false)) throw new IOException("无法保存新游戏的初始完整状态");
             HasGameSession = true;
             return true;
         }
@@ -154,13 +177,32 @@ public class SaveManager : MonoBehaviour
         };
     }
 
-    public void Save()
+    public void Save() => TrySave(false);
+
+    /// <summary>只允许日结编排在整轮成功后的最终保存窗口调用。</summary>
+    public bool SaveAfterSettlement() => TrySave(true);
+
+    private bool IsSaveAllowed(bool completedSettlement)
+    {
+        TimeManager time = TimeManager.Instance;
+        if (InitializationFailed || isRestoringState || time?.HasSettlementFailed == true ||
+            ItemUseService.IsCommittingItemUse ||
+            MissionManager.Instance?.IsSubmittingMission == true ||
+            MissionManager.Instance?.IsResolvingOutcome == true ||
+            EventManager.Instance?.IsResolvingEffects == true) return false;
+        if (completedSettlement && time?.IsSavingCompletedDay != true) return false;
+        return time?.IsAdvancingDay != true || (completedSettlement && time.IsSavingCompletedDay);
+    }
+
+    private bool TrySave(bool completedSettlement)
     {
         if (InitializationFailed)
         {
             Debug.LogWarning("存档初始化失败，已阻止覆盖存档");
-            return;
+            return false;
         }
+        // 中途保存请求由该日最后一次完整保存覆盖；不把半轮状态写到磁盘。
+        if (!IsSaveAllowed(completedSettlement)) return false;
         try
         {
             string json = JsonConvert.SerializeObject(CaptureState(), Formatting.Indented);
@@ -171,6 +213,7 @@ public class SaveManager : MonoBehaviour
             if (File.Exists(SavePath)) File.Move(SavePath, backupPath);
             File.Move(temporaryPath, SavePath);
             if (File.Exists(backupPath)) File.Delete(backupPath);
+            return true;
         }
         catch (Exception exception)
         {
@@ -185,12 +228,14 @@ public class SaveManager : MonoBehaviour
             {
                 Debug.LogError($"恢复旧档失败: {restoreException.Message}");
             }
+            return false;
         }
     }
 
     public bool Load()
     {
         if (!File.Exists(SavePath)) return false;
+        bool restorationStarted = false;
         try
         {
             GameState state = DeserializeCurrentVersion(File.ReadAllText(SavePath));
@@ -199,8 +244,10 @@ public class SaveManager : MonoBehaviour
             PrepareInfluenceStateForValidation(state);
             ValidateWorldMapState(state);
             MigrateState(state);
+            restorationStarted = true;
+            isRestoringState = true;
+            HasGameSession = false;
             TimeManager.Instance?.RestoreDay(state.currentDay);
-            TimeManager.Instance?.RestoreWorldTime(state.worldTime);
             if (PlayerManager.Instance != null) PlayerManager.Instance.playerData = state.sect ?? new PlayerData();
             WorldMapSession.Set(state.worldMap, state.worldMapProgress);
             if (WarehouseManager.Instance != null)
@@ -215,7 +262,11 @@ public class SaveManager : MonoBehaviour
             MissionManager.Instance?.RestoreDailyCandidates(candidateDay, state.dailyMissionCandidateIds);
             EventManager.Instance?.RestoreState(state.eventHistory, state.pendingEvents, state.randomSeed, state.randomRollCount,
                 state.eventInbox, state.activeEventEntryId, state.nextInboxSequence, state.eventGeneratedDay, state.eventGeneratedOrdinaryCount);
+            // 全部玩法状态恢复后才解除失败锁；读档始终先暂停。
+            TimeManager.Instance?.RestoreWorldTime(state.worldTime);
             TimeManager.Instance?.RestoreUnreadSettlement(state.unreadDaySettlement);
+            InitializationFailed = false;
+            HasGameSession = true;
             return true;
         }
         catch (SaveVersionMismatchException exception)
@@ -227,9 +278,15 @@ public class SaveManager : MonoBehaviour
         catch (Exception exception)
         {
             lastLoadFailedWithVersionMismatch = false;
+            if (restorationStarted)
+            {
+                HasGameSession = false;
+                TimeManager.Instance?.MarkSettlementFailed();
+            }
             Debug.LogError($"读取存档失败: {exception}");
             return false;
         }
+        finally { isRestoringState = false; }
     }
 
     public void AutoSave() => Save();
@@ -377,13 +434,6 @@ public class SaveManager : MonoBehaviour
             }
         }
         state.worldTime = state.worldTime ?? new WorldTimeSaveData();
-        if (state.worldTime.dailySchedule != null)
-        {
-            state.worldTime.dailySchedule.disciples = state.worldTime.dailySchedule.disciples ??
-                new System.Collections.Generic.List<DiscipleDailySchedule>();
-            foreach (DiscipleDailySchedule schedule in state.worldTime.dailySchedule.disciples.Where(item => item != null))
-                schedule.segments = schedule.segments ?? new System.Collections.Generic.List<DailyScheduleSegment>();
-        }
         if (state.sect != null)
         {
             state.sect.monthlyPlanTemplates = state.sect.monthlyPlanTemplates ?? new System.Collections.Generic.List<MonthlyPlanTemplate>();
@@ -446,6 +496,11 @@ public class SaveManager : MonoBehaviour
         if (state?.worldMap == null)
             throw new InvalidDataException("存档缺少世界地图快照");
         ValidateWorldTimeState(state);
+        if (state.activeMissions != null && state.activeMissions.Any(mission => mission == null ||
+                mission.cultivationCombatPowerContribution < 0 || mission.cultivationCombatPowerContribution > 60 ||
+                (!mission.hasCapabilitySnapshot && mission.cultivationCombatPowerContribution != 0)))
+            throw new InvalidDataException("任务修炼战力快照无效");
+        ValidateWaitingMissionNodes(state);
         ValidateTechniqueState(state);
         ValidateGrowthFeedbackState(state);
         if (state.characters == null || state.characters.Any(character => character == null ||
@@ -496,6 +551,7 @@ public class SaveManager : MonoBehaviour
             map.generationSettings == null)
             throw new InvalidDataException("世界地图生成版本与当前游戏不兼容");
         if (MapGenerationSettingsValidator.Validate(map.generationSettings).Count > 0 ||
+            (map.generationSettings.sectOpening && map.generationSettings.singleMountain) ||
             map.generationSettings.width != map.width ||
             map.generationSettings.height != map.height ||
             map.generationSettings.seed != map.userSeed ||
@@ -560,7 +616,10 @@ public class SaveManager : MonoBehaviour
         ValidateResourceEcology(map, progress, state.currentDay);
         MapSiteType[] candidateTypes = { MapSiteType.Village, MapSiteType.SpiritSpring, MapSiteType.SpiritMine,
             MapSiteType.CaveResidence, MapSiteType.BeastLair, MapSiteType.Ruin, MapSiteType.ResourceNode };
-        if (candidateTypes.Any(type => progress.mapSites.Count(site => site.siteType == type) != 1) ||
+        bool mountain = map.generationSettings.singleMountain;
+        if (candidateTypes.Any(type => mountain && type == MapSiteType.BeastLair
+                ? progress.mapSites.All(site => site.siteType != type)
+                : progress.mapSites.Count(site => site.siteType == type) != 1) ||
             progress.mapSites.Where(site => site.siteType != MapSiteType.SectBase)
                 .Any(site => IsInvalidContentSite(map, state.currentDay, site)))
             throw new InvalidDataException("世界地图候选内容无效");
@@ -568,6 +627,8 @@ public class SaveManager : MonoBehaviour
         ValidateMapMissionContexts(state, map, progress);
         ValidateInfluenceCache(map, progress);
         ValidateSectOrganization(state, map, progress);
+        ValidateNingluArrangements(state, progress);
+        if (map.generationSettings.IsSectOpening) ValidateOpeningLabor(state, progress);
 
         FoundingState founding = state.sect?.founding;
         if (founding == null || !founding.initialized)
@@ -649,8 +710,42 @@ public class SaveManager : MonoBehaviour
             .Where(site => site.siteType == MapSiteType.SectBase).ToList();
         bool hasEstablishedBase = founding.stage == FoundingStage.Cave ||
                                   founding.stage == FoundingStage.Completed;
+        if (mountain)
+        {
+            MountainOrders.Validate(state);
+            VillageEconomyRules.Validate(state);
+            MountainThreatRules.Validate(state);
+            if (hasEstablishedBase)
+            {
+                if (map.GetLocation(WorldLocationRules.StarterVillageId) != null ||
+                    map.GetLocationAt(map.cells[selected])?.id != WorldLocationRules.PlayerSectId)
+                    throw new InvalidDataException("村寨中心地点绑定无效");
+            }
+        }
         if (founding.completed != (founding.stage == FoundingStage.Completed))
             throw new InvalidDataException("立宗完成标记与阶段不一致");
+        // 完成是历史成果。后续设施或合作下降不能使旧成果失效。
+        if (founding.completed && (!founding.sectCreated || founding.firstLaborDeliveryDay < 0 ||
+                                  founding.firstGrowthAppliedDay < 0))
+            throw new InvalidDataException("首阶段完成缺少宗门成立、物资交付或成长应用证据");
+        if (founding.firstLaborDeliveryDay < -1 || founding.firstLaborDeliveryDay > state.currentDay + 1 ||
+            founding.firstGrowthAppliedDay < -1 || founding.firstGrowthAppliedDay > state.currentDay + 1 ||
+            (founding.firstGrowthAppliedDay >= 0) != !string.IsNullOrWhiteSpace(founding.firstGrowthAppliedCharacterId) ||
+            (founding.firstGrowthAppliedDay >= 0 &&
+             !founding.selectedFounderIds.Contains(founding.firstGrowthAppliedCharacterId)))
+            throw new InvalidDataException("首阶段里程碑日期或创始弟子引用无效");
+        ActiveThreatState threat = founding.externalThreat;
+        if (threat == null || threat.responseDay < -1 || !Enum.IsDefined(typeof(ExternalThreatStatus), threat.status) ||
+            !Enum.IsDefined(typeof(CombatPlanType), threat.selectedPlan) || threat.selectedCharacterIds == null ||
+            threat.selectedCharacterIds.Any(string.IsNullOrWhiteSpace) ||
+            threat.selectedCharacterIds.Distinct(StringComparer.Ordinal).Count() != threat.selectedCharacterIds.Count ||
+            (threat.responseDay >= 0 && (threat.responseDay != state.currentDay + 1 ||
+                threat.status != ExternalThreatStatus.Active ||
+                ExternalThreatRules.GetDefinition(threat.threatId) == null ||
+                (threat.selectedPlan == CombatPlanType.RetreatToCave
+                    ? threat.selectedCharacterIds.Count != 0
+                    : threat.selectedCharacterIds.Count < 1 || threat.selectedCharacterIds.Count > 3))))
+            throw new InvalidDataException("待执行护村命令的日期、方案或人员列表无效");
         if (!hasEstablishedBase)
         {
             if (sectBases.Count != 0 ||
@@ -886,7 +981,9 @@ public class SaveManager : MonoBehaviour
 
     private static bool IsInvalidContentSite(WorldMap map, int currentDay, MapSiteData site)
     {
-        if (site.siteId != WorldMapContentRules.CandidateId(site.siteType) ||
+        if ((map.generationSettings.singleMountain && site.siteType == MapSiteType.BeastLair
+            ? !MountainThreatRules.IsValidLairId(site)
+            : site.siteId != WorldMapContentRules.CandidateId(site.siteType)) ||
             site.siteName != WorldMapContentRules.SiteTypeLabel(site.siteType) ||
             !site.tags.SequenceEqual(WorldMapContentRules.CandidateTags(site.siteType), StringComparer.Ordinal)) return true;
         if (site.revealState != MapContentRevealState.Discovered &&
@@ -1140,32 +1237,49 @@ public class SaveManager : MonoBehaviour
             .ToDictionary(group => group.Key, group => group.First().Value);
     }
 
+    private static void ValidateWaitingMissionNodes(GameState state)
+    {
+        List<MissionSaveData> waiting = state.activeMissions?
+            .Where(mission => mission.state == MissionState.WaitingNode).ToList() ?? new List<MissionSaveData>();
+        if (waiting.Count == 0) return;
+        List<MissionData> templates = Resources.LoadAll<TextAsset>("Configs/Missions")
+            .Select(file => JsonConvert.DeserializeObject<MissionData>(file.text)).ToList();
+        foreach (MissionSaveData mission in waiting)
+        {
+            MissionData template = templates.FirstOrDefault(item => item?.id == mission.missionId);
+            if (template?.nodes == null || mission.currentNodeIndex < 0 ||
+                mission.currentNodeIndex >= template.nodes.Count ||
+                template.nodes[mission.currentNodeIndex]?.options == null ||
+                template.nodes[mission.currentNodeIndex].options.Count == 0 ||
+                template.nodes[mission.currentNodeIndex].options.Any(option => option == null) ||
+                string.IsNullOrWhiteSpace(mission.assignedCharacterId) ||
+                state.characters?.Any(character => character?.characterId == mission.assignedCharacterId && character.IsAlive) != true)
+                throw new InvalidDataException("待选择任务缺少可处理的节点或执行弟子");
+        }
+    }
+
     private static void ValidateWorldTimeState(GameState state)
     {
         WorldTimeSaveData time = state?.worldTime;
         WorldTimeConfig config = WorldTimeConfigLoader.Load();
-        if (time == null || time.currentHour < 0f || time.currentHour >= 24f ||
+        if (state.currentDay < 0 || time == null || float.IsNaN(time.dayProgress) || float.IsInfinity(time.dayProgress) ||
+            time.dayProgress < 0f || time.dayProgress >= 1f ||
             !config.speedMultipliers.Any(value => Mathf.Approximately(value, time.selectedSpeed)))
             throw new InvalidDataException("世界时间状态无效");
-        DailyScheduleState schedule = time.dailySchedule;
-        if (time.dayPrepared != (schedule != null))
-            throw new InvalidDataException("世界时间准备状态与锁定日程不一致");
-        if (schedule == null) return;
-        HashSet<string> characterIds = new HashSet<string>((state.characters ??
-            new System.Collections.Generic.List<CharacterState>())
-            .Where(item => item != null && !string.IsNullOrWhiteSpace(item.characterId))
-            .Select(item => item.characterId));
-        if (schedule.day != state.currentDay + 1 || schedule.disciples == null ||
-            schedule.disciples.Any(item => item == null || string.IsNullOrWhiteSpace(item.characterId) ||
-                !characterIds.Contains(item.characterId) ||
-                !Enum.IsDefined(typeof(MonthlyActivityType), item.activity) || item.segments == null ||
-                (item.activity == MonthlyActivityType.Training && !item.missionOccupied &&
-                 !DailyCultivationSimulator.IsActionId(item.cultivationActionId)) ||
-                item.segments.Any(segment => segment == null || segment.startHour < 0f ||
-                    segment.endHour > 24f || segment.endHour <= segment.startHour ||
-                    string.IsNullOrWhiteSpace(segment.actionId) || string.IsNullOrWhiteSpace(segment.label))) ||
-            schedule.disciples.GroupBy(item => item.characterId).Any(group => group.Count() > 1))
-            throw new InvalidDataException("当日锁定日程无效");
+        if (time.pendingItemChanges == null || time.pendingItemChanges.Any(change => change == null ||
+            string.IsNullOrWhiteSpace(change.itemId) || change.countChange == 0 ||
+            !ItemDatabase.IsKnownItem(change.itemId)) ||
+            time.pendingItemChanges.GroupBy(change => change.itemId, StringComparer.Ordinal).Any(group => group.Count() > 1))
+            throw new InvalidDataException("未结算库存差额无效");
+        foreach (ItemDayChange change in time.pendingItemChanges)
+        {
+            if (state.warehouse?.items == null) throw new InvalidDataException("未结算差额缺少对应库存");
+            long current = state.warehouse.items.Where(item => item?.itemId == change.itemId)
+                .Sum(item => (long)item.count);
+            long dayStart = current - change.countChange;
+            if (current < 0 || current > int.MaxValue || dayStart < 0 || dayStart > int.MaxValue)
+                throw new InvalidDataException("未结算库存差额与当前库存不一致");
+        }
     }
 
     private static void ValidateGrowthFeedbackState(GameState state)
@@ -1210,13 +1324,13 @@ public class SaveManager : MonoBehaviour
         if (item == null || string.IsNullOrWhiteSpace(item.discipleId) || item.monthIndex != monthIndex ||
             item.settledDays < 0 || item.plannedTrainingDays < 0 || item.plannedSectDutyDays < 0 ||
             item.plannedFreeDays < 0 || item.actualTrainingDays < 0 || item.actualSectDutyDays < 0 ||
-            item.actualFreeDays < 0 || item.missionDays < 0 || item.recoveryDays < 0 ||
+            item.actualFreeDays < 0 || item.missionDays < 0 || item.recoveryDays < 0 || item.threatResponseDays < 0 ||
             item.actionCounts == null || item.experienceIds == null || item.narrative == null ||
             item.narrative.repeatedPatternActivities == null || item.narrative.fatigueStageRecorded < 0 ||
             item.narrative.fatigueStageRecorded > 2 || item.maxFatigue < 0f || item.maxFatigue > 100f)
             return false;
         return item.plannedTrainingDays + item.plannedSectDutyDays + item.plannedFreeDays == item.settledDays &&
-            item.actualTrainingDays + item.actualSectDutyDays + item.actualFreeDays + item.missionDays + item.recoveryDays == item.settledDays &&
+            item.actualTrainingDays + item.actualSectDutyDays + item.actualFreeDays + item.missionDays + item.recoveryDays + item.threatResponseDays == item.settledDays &&
             item.actionCounts.All(action => action != null && !string.IsNullOrWhiteSpace(action.actionId) && action.count > 0) &&
             item.actionCounts.GroupBy(action => action.actionId).All(group => group.Count() == 1) &&
             item.narrative.repeatedPatternActivities.All(activity =>
@@ -1255,36 +1369,105 @@ public class SaveManager : MonoBehaviour
 
         HashSet<string> departmentIds = new HashSet<string>(
             player.departments.Select(item => item.departmentId), StringComparer.Ordinal);
-        if (progress.functionalZones.Any(zone => zone == null ||
-                zone.zoneId != SectFunctionalZoneRules.ZoneId(zone.cellIndex) ||
-                !WorldMapProgressRules.IsValidCell(map, zone.cellIndex) ||
-                !Enum.IsDefined(typeof(FunctionalZoneType), zone.type) ||
-                !Enum.IsDefined(typeof(FunctionalZoneStage), zone.stage) ||
-                zone.phaseProgress < 0f || zone.harvestProgress < 0f ||
-                (zone.stage == FunctionalZoneStage.Planned &&
-                 zone.phaseProgress >= SectFunctionalZoneRules.PlannedThreshold) ||
-                (zone.stage == FunctionalZoneStage.Developing &&
-                 zone.phaseProgress >= SectFunctionalZoneRules.DevelopingThreshold) ||
-                (zone.stage == FunctionalZoneStage.Operational &&
-                 (zone.phaseProgress != 0f || zone.harvestProgress > SectFunctionalZoneRules.HarvestReadyThreshold)) ||
-                (!string.IsNullOrWhiteSpace(zone.assignedDepartmentId) &&
-                 !departmentIds.Contains(zone.assignedDepartmentId))) ||
+        if (progress.functionalZones.Any(zone => zone == null) ||
             progress.functionalZones.GroupBy(zone => zone.zoneId).Any(group => group.Count() > 1) ||
             progress.functionalZones.GroupBy(zone => zone.cellIndex).Any(group => group.Count() > 1))
             throw new InvalidDataException("宗门功能区结构无效");
 
         foreach (SectFunctionalZoneState zone in progress.functionalZones)
         {
+            if (!SectFunctionalZoneRules.TryGetDefinition(zone, out SectFunctionalZoneDefinition definition,
+                    out string definitionReason))
+                throw new InvalidDataException($"宗门功能区定义无效：{definitionReason}");
+            if (zone.zoneId != SectFunctionalZoneRules.ZoneId(zone.cellIndex) ||
+                !WorldMapProgressRules.IsValidCell(map, zone.cellIndex) ||
+                !Enum.IsDefined(typeof(FunctionalZoneStage), zone.stage) ||
+                float.IsNaN(zone.phaseProgress) || float.IsInfinity(zone.phaseProgress) ||
+                float.IsNaN(zone.harvestProgress) || float.IsInfinity(zone.harvestProgress) ||
+                zone.phaseProgress < 0f || zone.harvestProgress < 0f ||
+                (zone.stage == FunctionalZoneStage.ClearingWithLabor &&
+                 (map.generationSettings?.IsSectOpening != true || zone.phaseProgress != 0f)) ||
+                (map.generationSettings.IsSectOpening && zone.definitionId != SectFunctionalZoneRules.NingluZoneId &&
+                 (zone.stage == FunctionalZoneStage.Planned ||
+                  (zone.stage == FunctionalZoneStage.Developing && zone.phaseProgress != 0f))) ||
+                (zone.stage == FunctionalZoneStage.Planned && zone.phaseProgress >= definition.plannedWork) ||
+                (zone.stage == FunctionalZoneStage.Developing && zone.phaseProgress >= definition.developingWork) ||
+                (zone.stage != FunctionalZoneStage.Operational && zone.harvestProgress != 0f) ||
+                (zone.stage == FunctionalZoneStage.Operational &&
+                 (zone.phaseProgress != 0f || zone.harvestProgress > definition.harvestWork)) ||
+                (!string.IsNullOrWhiteSpace(zone.assignedDepartmentId) &&
+                 !departmentIds.Contains(zone.assignedDepartmentId)))
+                throw new InvalidDataException("宗门功能区结构无效");
             WorldCell cell = map.cells[zone.cellIndex];
             CellInfluenceRuntimeState influence = WorldMapInfluenceRules.GetCellState(map, progress, zone.cellIndex);
             if (progress.exploredCellIndices?.Contains(zone.cellIndex) != true || !cell.isBuildable ||
                 cell.landform == LandformType.DeepWater || cell.landform == LandformType.ShallowWater ||
                 influence.controllerSectId != WorldMapProgressRules.PlayerSectOwnerId ||
                 influence.level < InfluenceLevel.Influence ||
-                progress.mapSites.Any(site => site?.cellIndex == zone.cellIndex) ||
-                progress.resourceNodes.Any(node => node?.cellIndex == zone.cellIndex))
+                SectFunctionalZoneRules.HasConflictingContent(map, progress, zone.cellIndex))
                 throw new InvalidDataException("宗门功能区所在地图格无效");
         }
+    }
+
+    private static void ValidateOpeningLabor(GameState state, WorldMapProgressState progress)
+    {
+        VillageState village = state.sect?.founding?.village;
+        if (village == null || village.totalLabor < 0 || village.reservedLabor < 0 ||
+            village.reservedLabor > village.totalLabor)
+            throw new InvalidDataException("宗门开局劳力总额或预留无效");
+        long expected = progress.functionalZones.LongCount(zone =>
+            zone.stage == FunctionalZoneStage.ClearingWithLabor) * SectFunctionalZoneRules.ClearingLabor;
+        var jobs = state.activeMissions.Where(mission => mission.mapContext == null &&
+            (mission.state == MissionState.Active || mission.state == MissionState.WaitingNode)).ToList();
+        if (jobs.Count > 0)
+        {
+            // 地图 Mission 固定不占劳力；其他活动任务从实际模板读取，待领取任务已交还工人。
+            var costs = Resources.LoadAll<TextAsset>("Configs/Missions").Concat(Resources.LoadAll<TextAsset>("Configs/Events"))
+                .Select(file => JsonConvert.DeserializeObject<MissionData>(file.text))
+                .Where(template => template != null && template.laborCost > 0)
+                .ToDictionary(template => template.id, template => template.laborCost, StringComparer.Ordinal);
+            foreach (var job in jobs)
+                if (job.missionId != null && costs.TryGetValue(job.missionId, out int cost)) expected += cost;
+        }
+        if (expected != village.reservedLabor)
+            throw new InvalidDataException("药田施工和活动任务的劳力与预留记录不一致");
+    }
+
+    private static void ValidateNingluArrangements(GameState state, WorldMapProgressState progress)
+    {
+        int reserved = 0;
+        foreach (CharacterState character in state.characters)
+        {
+            int day = character.ningluTrainingDay;
+            if (day == 0) continue;
+            if (!character.IsAlive || day <= state.currentDay ||
+                (long)day > (long)state.currentDay + MonthlyPlanRules.DaysPerMonth)
+                throw new InvalidDataException("凝露草修炼安排的弟子或日期无效");
+            reserved++;
+        }
+
+        var gardeners = new HashSet<string>(StringComparer.Ordinal);
+        foreach (SectFunctionalZoneState zone in progress.functionalZones)
+        {
+            string actorId = zone.pendingTransplantDiscipleId;
+            if (zone.definitionId != SectFunctionalZoneRules.NingluZoneId ||
+                zone.stage == FunctionalZoneStage.Operational)
+            {
+                if (!string.IsNullOrEmpty(actorId)) throw new InvalidDataException("非待移栽地块残留药童指派");
+                continue;
+            }
+            if ((zone.stage != FunctionalZoneStage.Planned && zone.stage != FunctionalZoneStage.ClearingWithLabor) ||
+                zone.phaseProgress != 0f ||
+                string.IsNullOrEmpty(actorId) || !gardeners.Add(actorId) ||
+                state.sect.founding?.selectedFounderIds?.Contains(actorId) != true ||
+                !state.characters.Any(person => person.characterId == actorId && person.IsAlive &&
+                    person.initialFeatureId == FoundingRules.HerbApprenticeFeature))
+                throw new InvalidDataException("待移栽药圃的状态或药童引用无效");
+            reserved++;
+        }
+        long stock = state.warehouse?.items?.Where(stack => stack?.itemId == NingluStock.ItemId)
+            .Sum(stack => (long)stack.count) ?? 0;
+        if (reserved > stock) throw new InvalidDataException("已安排的凝露草超过实际库存");
     }
 
     private static void NormalizeTechniqueLibrary(PlayerData player)

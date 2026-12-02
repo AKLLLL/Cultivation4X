@@ -53,6 +53,16 @@ public static class WorldMap3DPrefabBuilder
         SerializedObject iconSerialized = new SerializedObject(iconRenderer);
         iconSerialized.FindProperty("terrainRenderer").objectReferenceValue = terrainRenderer;
         iconSerialized.FindProperty("respectKnowledgeMask").boolValue = true;
+        const string artFolder = "Assets/MapSystem/Art/SectMapSample/";
+        Shader artShader = AssetDatabase.LoadAssetAtPath<Shader>(
+            "Assets/MapSystem/Presentation/SectTerritoryArt.shader");
+        AssignReference(iconSerialized, "territoryArtShader", artShader);
+        AssignReference(iconSerialized, "sectGate", AssetDatabase.LoadAssetAtPath<Sprite>(artFolder + "SectGate.png"));
+        AssignReference(iconSerialized, "villageBuildings", AssetDatabase.LoadAssetAtPath<Sprite>(artFolder + "QingshiVillage.png"));
+        AssignReference(iconSerialized, "pineOutcrop", AssetDatabase.LoadAssetAtPath<Sprite>(artFolder + "PineOutcrop.png"));
+        AssignReference(iconSerialized, "plannedPlot", AssetDatabase.LoadAssetAtPath<Sprite>(artFolder + "HerbPlotPlanned.png"));
+        AssignReference(iconSerialized, "developingPlot", AssetDatabase.LoadAssetAtPath<Sprite>(artFolder + "HerbPlotDeveloping.png"));
+        AssignReference(iconSerialized, "operationalPlot", AssetDatabase.LoadAssetAtPath<Sprite>(artFolder + "HerbPlotOperational.png"));
         iconSerialized.ApplyModifiedPropertiesWithoutUndo();
 
         GameObject regionNameObject = new GameObject("RegionNameRenderer");
@@ -67,6 +77,11 @@ public static class WorldMap3DPrefabBuilder
         influenceObject.transform.SetParent(root.transform, false);
         WorldMapInfluenceOverlayRenderer influenceRenderer =
             influenceObject.AddComponent<WorldMapInfluenceOverlayRenderer>();
+
+        var influenceSerialized = new SerializedObject(influenceRenderer);
+        AssignReference(influenceSerialized, "territoryBackdrop", AssetDatabase.LoadAssetAtPath<Texture2D>(artFolder + "TerrainBackdrop.png"));
+        AssignReference(influenceSerialized, "territoryArtShader", artShader);
+        influenceSerialized.ApplyModifiedPropertiesWithoutUndo();
 
         GameObject selectionObject = new GameObject("WorldMapSelectionOverlayRenderer");
         selectionObject.transform.SetParent(root.transform, false);

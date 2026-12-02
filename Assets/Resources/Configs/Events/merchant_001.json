@@ -33,7 +33,7 @@
                     [
                         {
                             "type":"RemoveItem",
-                            "itemId":"heal_pill",
+                            "itemId":"healing_pill_001",
                             "count":1
                         },
 

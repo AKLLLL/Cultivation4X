@@ -9,6 +9,7 @@ public class EventManager : MonoBehaviour
     public static EventManager Instance { get; private set; }
     public event Action<ActiveCharacterEvent> OnEventPresented;
     public event Action<EventHistoryRecord> OnEventResolved;
+    public bool IsResolvingEffects { get; private set; }
 
     private readonly Dictionary<string, EventDefinition> definitions = new Dictionary<string, EventDefinition>();
     private readonly List<EventHistoryRecord> history = new List<EventHistoryRecord>();
@@ -89,6 +90,7 @@ public class EventManager : MonoBehaviour
 
     public bool PrepareForDayAdvance(int day, out string reason)
     {
+        if (IsResolvingEffects) { reason = "事件正在处理中"; return false; }
         CancelInvalidInbox(day);
         ResolveExpired(day);
         if (inbox.Any(item => IsCritical(item))) { reason = "存在尚未处理的关键事件"; return false; }
@@ -99,7 +101,8 @@ public class EventManager : MonoBehaviour
 
     public bool TryTriggerSource(EventSource source, NPCRuntime actor = null)
     {
-        int day = TimeManager.Instance == null ? 0 : TimeManager.Instance.CurrentDay;
+        if (MountainOrders.IsMountain) return false;
+        int day = TimeManager.Instance == null ? 0 : TimeManager.Instance.SettlementDay;
         ResetDailyGeneration(day);
         bool explicitSource = source == EventSource.FollowUp || source == EventSource.Exploration;
         if (!explicitSource)
@@ -162,7 +165,7 @@ public class EventManager : MonoBehaviour
             ? null
             : new Dictionary<string, string> { { "actor", actor.CharacterId } };
         if (!TryCreateEvent(eventId, fixedIds, out ActiveCharacterEvent created)) return false;
-        Enqueue(created, TimeManager.Instance == null ? 0 : TimeManager.Instance.CurrentDay);
+        Enqueue(created, TimeManager.Instance == null ? 0 : TimeManager.Instance.SettlementDay);
         return true;
     }
 
@@ -179,66 +182,134 @@ public class EventManager : MonoBehaviour
             return true;
         Dictionary<string, string> fixedIds = new Dictionary<string, string> { { "actor", actorId } };
         if (!TryCreateEvent(eventId, fixedIds, out ActiveCharacterEvent created)) return false;
-        Enqueue(created, TimeManager.Instance == null ? 0 : TimeManager.Instance.CurrentDay);
+        Enqueue(created, TimeManager.Instance == null ? 0 : TimeManager.Instance.SettlementDay);
         return true;
     }
 
     public bool ChooseOption(string optionId)
     {
-        if (activeEvent == null) return false;
-        EventOptionDefinition option = activeEvent.Definition.options.FirstOrDefault(item => item.id == optionId);
-        if (option == null || !ConditionsPass(option.conditions, activeEvent.Participants)) return false;
+        if (IsResolvingEffects || activeEvent == null) return false;
+        ActiveCharacterEvent selected = activeEvent;
+        EventOptionDefinition option = selected.Definition.options.FirstOrDefault(item => item.id == optionId);
+        if (option == null || !ConditionsPass(option.conditions, selected.Participants)) return false;
         EventOutcomeDefinition outcome = WeightedOutcome(option.outcomes);
         if (outcome == null) return false;
-        if (!CanApplyEffects(outcome.effects, activeEvent.Participants)) return false;
+        if (!CanApplyEffects(outcome.effects, selected.Participants)) return false;
 
-        int day = TimeManager.Instance == null ? 0 : TimeManager.Instance.ActiveDay;
-        foreach (EventEffect effect in outcome.effects ?? Enumerable.Empty<EventEffect>())
-            ApplyEffect(effect, activeEvent.Participants, day);
-
-        EventHistoryRecord record = new EventHistoryRecord
+        int day = TimeManager.Instance == null ? 0 : TimeManager.Instance.SettlementDay;
+        EventHistoryRecord record;
+        IsResolvingEffects = true;
+        try
         {
-            eventId = activeEvent.Definition.id,
-            day = day,
-            optionId = option.id,
-            resultText = Format(outcome.text, activeEvent.Participants),
-            participantIds = activeEvent.Participants.ToDictionary(pair => pair.Key, pair => pair.Value.CharacterId)
-        };
-        history.Add(record);
-        foreach (NPCRuntime participant in activeEvent.Participants.Values.Distinct())
-            ExperienceRecordRules.Add(participant.Character, day, ExperienceType.Event,
-                activeEvent.Definition.isCritical ? ExperienceImportance.Major : ExperienceImportance.Minor,
-                "event", record.resultText, record.eventId);
+            bool completed = TryApplyEffects(outcome.effects, selected.Participants, day,
+                out bool effectsStarted, out string failureReason);
+            if (!completed && !effectsStarted) return false;
 
-        string effectText = FormatEffectSummary(outcome.effects, activeEvent.Participants);
-        Debug.Log(string.IsNullOrEmpty(effectText)
-            ? $"事件：{Format(activeEvent.Definition.title, activeEvent.Participants)}，选择：{option.text}，结果：{record.resultText}"
-            : $"事件：{Format(activeEvent.Definition.title, activeEvent.Participants)}，选择：{option.text}，结果：{record.resultText}，{effectText}");
+            // 交错链不承诺整体回滚；已执行过效果时必须进入终态，防止重选重放前段。
+            record = new EventHistoryRecord
+            {
+                eventId = selected.Definition.id,
+                day = day,
+                optionId = completed ? option.id : "cancelled",
+                resultText = completed ? Format(outcome.text, selected.Participants)
+                    : $"事件效果执行中断：{failureReason}；已发生的变化保留。",
+                participantIds = selected.Participants.ToDictionary(pair => pair.Key, pair => pair.Value.CharacterId)
+            };
+            history.Add(record);
+            foreach (NPCRuntime participant in selected.Participants.Values.Distinct())
+                ExperienceRecordRules.Add(participant.Character, day, ExperienceType.Event,
+                    selected.Definition.isCritical ? ExperienceImportance.Major : ExperienceImportance.Minor,
+                    "event", record.resultText, record.eventId);
 
-        string resolvedEntryId = activeEvent.EntryId;
-        activeEvent = null;
-        inbox.RemoveAll(item => item.entryId == resolvedEntryId);
-        OnEventResolved?.Invoke(record);
+            activeEvent = null;
+            inbox.RemoveAll(item => item.entryId == selected.EntryId);
+            string effectText = completed ? FormatEffectSummary(outcome.effects, selected.Participants) : string.Empty;
+            Debug.Log(string.IsNullOrEmpty(effectText)
+                ? $"事件：{Format(selected.Definition.title, selected.Participants)}，选择：{option.text}，结果：{record.resultText}"
+                : $"事件：{Format(selected.Definition.title, selected.Participants)}，选择：{option.text}，结果：{record.resultText}，{effectText}");
+        }
+        finally { IsResolvingEffects = false; }
+
         SaveManager.Instance?.AutoSave();
+        NotifyEventResolved(record);
         return true;
     }
 
     private bool CanApplyEffects(IEnumerable<EventEffect> effects, Dictionary<string, NPCRuntime> participants)
     {
-        List<ItemReward> additions = new List<ItemReward>();
-        Dictionary<string, int> removals = new Dictionary<string, int>();
+        List<InventoryOperation> operations = new List<InventoryOperation>();
         foreach (EventEffect effect in effects ?? Enumerable.Empty<EventEffect>())
         {
+            if (effect == null || !Enum.IsDefined(typeof(EventEffectType), effect.type)) return false;
             if (!string.IsNullOrEmpty(effect.participant) && !participants.ContainsKey(effect.participant) && effect.type != EventEffectType.AddReputation)
                 return false;
-            if (effect.type == EventEffectType.AddItem) additions.Add(new ItemReward { itemId = effect.value, count = effect.amount });
-            if (effect.type == EventEffectType.RemoveItem)
-                removals[effect.value] = removals.TryGetValue(effect.value, out int count) ? count + effect.amount : effect.amount;
+            if (IsInventoryEffect(effect))
+            {
+                if (effect.amount <= 0) return false;
+                operations.Add(ToInventoryOperation(effect));
+            }
             if (effect.type == EventEffectType.ScheduleEvent && !definitions.ContainsKey(effect.value)) return false;
         }
-        if (WarehouseManager.Instance == null && (additions.Count > 0 || removals.Count > 0)) return false;
-        if (additions.Count > 0 && !WarehouseManager.Instance.CanAddRewards(additions)) return false;
-        return removals.All(item => WarehouseManager.Instance.GetItemCount(item.Key) >= item.Value);
+        // 全链仅预检资源声明顺序；执行仍在每个非资源效果前提交其前面的连续段。
+        return operations.Count == 0 || (WarehouseManager.Instance != null &&
+            WarehouseManager.Instance.PreviewBatch(operations).Success);
+    }
+
+    private bool TryApplyEffects(IEnumerable<EventEffect> effects, Dictionary<string, NPCRuntime> participants,
+        int day, out bool effectsStarted, out string reason)
+    {
+        effectsStarted = false;
+        List<InventoryOperation> segment = new List<InventoryOperation>();
+        foreach (EventEffect effect in effects ?? Enumerable.Empty<EventEffect>())
+        {
+            if (IsInventoryEffect(effect))
+            {
+                segment.Add(ToInventoryOperation(effect));
+                continue;
+            }
+            if (!TryApplyInventorySegment(segment, ref effectsStarted, out reason)) return false;
+            effectsStarted = true;
+            try { ApplyEffect(effect, participants, day); }
+            catch (Exception exception)
+            {
+                reason = $"{effect.type} 未能执行完成：{exception.Message}";
+                return false;
+            }
+        }
+        return TryApplyInventorySegment(segment, ref effectsStarted, out reason);
+    }
+
+    private static bool IsInventoryEffect(EventEffect effect) =>
+        effect.type == EventEffectType.AddItem || effect.type == EventEffectType.RemoveItem;
+
+    private static InventoryOperation ToInventoryOperation(EventEffect effect) =>
+        new InventoryOperation(effect.value, effect.type == EventEffectType.AddItem ? effect.amount : -effect.amount);
+
+    private static bool TryApplyInventorySegment(List<InventoryOperation> segment, ref bool effectsStarted,
+        out string reason)
+    {
+        reason = null;
+        if (segment.Count == 0) return true;
+        if (WarehouseManager.Instance == null) { reason = "仓库尚未初始化"; return false; }
+        InventoryBatchResult result = WarehouseManager.Instance.TryApplyBatch(segment);
+        if (!result.Success) { reason = result.Reason; return false; }
+        effectsStarted = true;
+        segment.Clear();
+        return true;
+    }
+
+    private void NotifyEventResolved(EventHistoryRecord record)
+    {
+        Action<EventHistoryRecord> listeners = OnEventResolved;
+        if (listeners == null) return;
+        foreach (Action<EventHistoryRecord> listener in listeners.GetInvocationList())
+        {
+            try { listener(record); }
+            catch (Exception exception)
+            {
+                Debug.LogWarning("事件界面刷新失败，处理结果已保留: " + exception.Message);
+            }
+        }
     }
 
     private void ApplyEffect(EventEffect effect, Dictionary<string, NPCRuntime> participants, int recordDay)
@@ -262,12 +333,6 @@ public class EventManager : MonoBehaviour
                 if (actor != null) NPCManager.Instance.ApplyPermanentTrauma(actor, effect.value, recordDay);
                 break;
             case EventEffectType.Kill: if (actor != null) NPCManager.Instance.Kill(actor, effect.value, recordDay); break;
-            case EventEffectType.AddItem:
-                WarehouseManager.Instance?.AddItem(effect.value, effect.amount);
-                break;
-            case EventEffectType.RemoveItem:
-                WarehouseManager.Instance?.RemoveItem(effect.value, effect.amount);
-                break;
             case EventEffectType.ScheduleEvent:
                 pending.Add(new PendingEvent
                 {
@@ -294,7 +359,9 @@ public class EventManager : MonoBehaviour
     {
         result = new Dictionary<string, NPCRuntime>();
         if (fixedIds != null) fixedIds = CleanParticipantIds(fixedIds);
-        if (NPCManager.Instance == null) return definition.participants == null || definition.participants.Count == 0;
+        if (NPCManager.Instance == null)
+            return (definition.participants == null || definition.participants.Count == 0) &&
+                ConditionsPass(definition.conditions, result);
         Dictionary<string, NPCRuntime> bindings = result;
         foreach (EventParticipantRule rule in definition.participants ?? Enumerable.Empty<EventParticipantRule>())
         {
@@ -346,9 +413,15 @@ public class EventManager : MonoBehaviour
                 case EventConditionType.MinimumItem:
                     if (WarehouseManager.Instance == null || !WarehouseManager.Instance.HasItem(condition.value, condition.intValue)) return false;
                     break;
-                case EventConditionType.LivingCharacterCount: if (NPCManager.Instance.GetLivingNPC().Count < condition.intValue) return false; break;
+                case EventConditionType.LivingCharacterCount:
+                    if (NPCManager.Instance == null || NPCManager.Instance.GetLivingNPC().Count < condition.intValue) return false;
+                    break;
                 case EventConditionType.HasRelationship:
                     if (npc == null || !npc.Character.relationships.Any(r => r.tag == condition.relationshipTag)) return false;
+                    break;
+                case EventConditionType.HasFacility:
+                    if (!TryParseFacility(condition.value, out FacilityType facility) ||
+                        PlayerManager.Instance == null || !PlayerManager.Instance.HasFacility(facility)) return false;
                     break;
             }
         }
@@ -358,12 +431,24 @@ public class EventManager : MonoBehaviour
     private void Present(ActiveCharacterEvent characterEvent)
     {
         activeEvent = characterEvent;
-        OnEventPresented?.Invoke(characterEvent);
+        Action<ActiveCharacterEvent> listeners = OnEventPresented;
+        if (listeners != null)
+        {
+            foreach (Action<ActiveCharacterEvent> listener in listeners.GetInvocationList())
+            {
+                try { listener(characterEvent); }
+                catch (Exception exception)
+                {
+                    Debug.LogWarning("事件界面显示失败，事件仍可处理: " + exception.Message);
+                }
+            }
+        }
         Debug.Log($"事件：{Format(characterEvent.Definition.title, characterEvent.Participants)}");
     }
 
     public bool OpenInboxEntry(string entryId)
     {
+        if (IsResolvingEffects) return false;
         EventInboxEntry entry = inbox.FirstOrDefault(item => item.entryId == entryId);
         if (entry == null) return false;
         if (!TryCreateEvent(entry.eventId, entry.participantIds, out ActiveCharacterEvent created))
@@ -457,7 +542,7 @@ public class EventManager : MonoBehaviour
         EventHistoryRecord record = new EventHistoryRecord { eventId = eventId, day = day, optionId = "cancelled", resultText = reason,
             participantIds = participants ?? new Dictionary<string, string>() };
         history.Add(record);
-        OnEventResolved?.Invoke(record);
+        NotifyEventResolved(record);
     }
 
     private bool IsCritical(EventInboxEntry entry) =>
@@ -635,9 +720,23 @@ public class EventManager : MonoBehaviour
         if (definition.options == null || definition.options.Count < 2) { error = "事件至少需要两个选项"; return false; }
         if (definition.options.Any(option => string.IsNullOrWhiteSpace(option.id) || option.outcomes == null || option.outcomes.Count == 0))
         { error = "选项缺少 ID 或结果"; return false; }
+        IEnumerable<EventCondition> conditions = (definition.conditions ?? Enumerable.Empty<EventCondition>())
+            .Concat((definition.participants ?? Enumerable.Empty<EventParticipantRule>())
+                .Where(rule => rule != null).SelectMany(rule => rule.conditions ?? Enumerable.Empty<EventCondition>()))
+            .Concat(definition.options.SelectMany(option => option.conditions ?? Enumerable.Empty<EventCondition>()));
+        foreach (EventCondition condition in conditions)
+        {
+            if (condition?.type != EventConditionType.HasFacility || TryParseFacility(condition.value, out _)) continue;
+            error = $"事件 {definition.id} 的 HasFacility 条件设施无效：{condition.value ?? "<空>"}";
+            return false;
+        }
         error = null;
         return true;
     }
+
+    private static bool TryParseFacility(string value, out FacilityType facility) =>
+        Enum.TryParse(value, out facility) && Enum.IsDefined(typeof(FacilityType), facility) &&
+        string.Equals(value, facility.ToString(), StringComparison.Ordinal);
 
     private static void NormalizeDefinition(EventDefinition definition)
     {

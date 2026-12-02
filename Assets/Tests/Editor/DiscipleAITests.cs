@@ -444,10 +444,10 @@ public class DiscipleAITests
 
         DiscipleAIConfig config = DiscipleAIConfigLoader.Load();
         Assert.AreEqual(4, config.Goals.Count);
-        Assert.AreEqual(10, config.Actions.Count);
+        Assert.AreEqual(11, config.Actions.Count);
         Assert.AreEqual(5, config.Actions.Count(action =>
             action.executionKind == ActionExecutionKind.AutonomousMission));
-        Assert.AreEqual(5, config.Actions.Count(action =>
+        Assert.AreEqual(6, config.Actions.Count(action =>
             action.executionKind == ActionExecutionKind.SectDuty));
         Assert.AreEqual(1, config.Identities.Count);
         Assert.IsNotNull(config.GetIdentity("inner_disciple"));
@@ -519,28 +519,31 @@ public class DiscipleAITests
     public void MentalState_MissionOutcomesUseApprovedValuesAndClamp()
     {
         NPCRuntime npc = CreateRuntime("t_mental_results", "测试弟子");
+        MissionManager missions = Add<MissionManager>("Missions");
+        MissionManager.Instance = missions;
         MethodInfo record = typeof(MissionManager).GetMethod("RecordMissionOutcome",
-            BindingFlags.Static | BindingFlags.NonPublic);
+            BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(record);
 
-        record.Invoke(null, new object[]
+        record.Invoke(missions, new object[]
         {
             npc, new MissionData { id = DiscipleMentalStateRules.CultivationMissionId, name = "自由修炼" },
             MissionResultTier.Qualified
         });
         Assert.AreEqual(100, npc.MentalState);
-        record.Invoke(null, new object[]
+        record.Invoke(missions, new object[]
         {
             npc, new MissionData { id = DiscipleMentalStateRules.CultivationMissionId, name = "自由修炼" },
             MissionResultTier.Insufficient
         });
         Assert.AreEqual(100, npc.MentalState);
-        record.Invoke(null, new object[]
+        record.Invoke(missions, new object[]
         {
             npc, new MissionData { id = DiscipleMentalStateRules.RestMissionId, name = "静养" },
             MissionResultTier.Qualified
         });
         Assert.AreEqual(100, npc.MentalState);
-        record.Invoke(null, new object[]
+        record.Invoke(missions, new object[]
         {
             npc, new MissionData { id = DiscipleMentalStateRules.RestMissionId, name = "静养" },
             MissionResultTier.Insufficient

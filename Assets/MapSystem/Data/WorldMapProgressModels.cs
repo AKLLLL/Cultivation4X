@@ -73,6 +73,8 @@ namespace Cultivation4X.WorldMap
     [Serializable]
     public sealed class MapSiteData
     {
+        public int mountainGuardCount;
+        public bool mountainGuAwaitingDelivery;
         public string siteId;
         public int cellIndex = -1;
         public MapSiteType siteType;

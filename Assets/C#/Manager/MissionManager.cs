@@ -62,6 +62,8 @@ public class MissionManager : MonoBehaviour
         new List<Mission>();
     private readonly List<string> dailyMissionCandidateIds = new List<string>();
     private int missionCandidateDay = -1;
+    private int processingDay = -1;
+    private int ActionDay => processingDay >= 0 ? processingDay : TimeManager.Instance?.SettlementDay ?? 1;
     private readonly List<MissionDayResult> dailyResults = new List<MissionDayResult>();
 
 
@@ -222,126 +224,180 @@ public class MissionManager : MonoBehaviour
     /// </summary>
     public void OnMissionNodeTriggered(Mission mission)
     {
-
-        if (missionNodePanel == null)
-        {
-            Debug.LogWarning(
-            "没有绑定MissionNodePanel"
-            );
-
-            return;
-        }
-
-
-        missionNodePanel.Show(mission);
-
+        if (mission?.State != MissionState.WaitingNode || mission.CurrentNode == null) return;
+        TryOpenWaitingNode(mission);
     }
+
+    /// <summary>选择仍由任务状态保存；该列表仅是可随时重建的稳定顺序视图。</summary>
+    public IReadOnlyList<Mission> GetWaitingNodeMissions() => activeMissions
+        .Where(mission => mission != null && mission.State == MissionState.WaitingNode && mission.CurrentNode != null)
+        .OrderBy(mission => mission.Data.id, StringComparer.Ordinal)
+        .ThenBy(mission => mission.AssignedNPC?.CharacterId, StringComparer.Ordinal)
+        .ToList();
+
+    public bool TryOpenWaitingNode(Mission mission)
+    {
+        if (missionNodePanel == null || mission == null || !activeMissions.Contains(mission) ||
+            mission.State != MissionState.WaitingNode || mission.CurrentNode == null) return false;
+        missionNodePanel.Show(mission);
+        return true;
+    }
+
+    public bool TryOpenNextPendingNode() => TryOpenWaitingNode(GetWaitingNodeMissions().FirstOrDefault());
     /// <summary>
     /// UI调用
     /// 开始任务
     /// </summary>
-    public void TriggerMission(
-        string missionId,
-        NPCRuntime npc)
+    public void TriggerMission(string missionId, NPCRuntime npc)
     {
-        if (!CanTriggerMission(missionId, npc, out string reason))
-        {
-            Debug.LogWarning(reason);
-            return;
-        }
-        TryCancelAutonomousMission(npc, out _);
-        if (!npc.CanDispatch())
-        {
-            Debug.Log(
-            $"{npc.Data.npcName} 当前无法执行任务"
-            );
+        if (!TryTriggerMission(missionId, npc, out string reason)) Debug.LogWarning(reason);
+    }
 
-            return;
-        }
-        Mission mission =
-            CreateMission(missionId);
-        if (mission == null)
-            return;
-        if (!TrySpendMissionCosts(mission.Data, out reason))
-        {
-            Debug.LogWarning(reason);
-            return;
-        }
-        if (!PlayerManager.Instance.TryReserveLabor(mission.Data.laborCost, out reason))
-        {
-            RefundMissionCosts(mission.Data);
-            Debug.LogWarning(reason);
-            return;
-        }
-        mission.StartMission(npc);
-        TriggerMissionSource(mission.Data, npc, false);
-
-        activeMissions.Add(mission);
-        Debug.Log(
-        $"创建任务实例:{mission.Data.name}"
-    );
-        Debug.Log(
-            $"开始任务:{mission.Data.name}"
-        );
-        SaveManager.Instance?.AutoSave();
+    public bool TryTriggerMission(string missionId, NPCRuntime npc, out string reason)
+    {
+        MissionData data = GetMissionData(missionId);
+        if (data != null && IsLaborOnlyFoundingAction(data.foundingAction))
+        { reason = "请通过劳动力任务入口安排"; return false; }
+        return TrySubmitMission(data, npc, ActionDecisionContext.ForPlayer(), null, out _, out reason);
     }
 
     public void TriggerLaborMission(string missionId)
     {
-        if (!CanTriggerLaborMission(missionId, out string reason))
-        {
+        MissionData data = GetMissionData(missionId);
+        if (data == null || !IsLaborOnlyFoundingAction(data.foundingAction))
+        { Debug.LogWarning("该任务不是劳动力任务"); return; }
+        if (!TrySubmitMission(data, null, ActionDecisionContext.ForPlayer(), null, out _, out string reason))
             Debug.LogWarning(reason);
-            return;
-        }
-        Mission mission = CreateMission(missionId);
-        if (mission == null)
-            return;
-        if (!TrySpendMissionCosts(mission.Data, out reason))
-        {
-            Debug.LogWarning(reason);
-            return;
-        }
-        if (!PlayerManager.Instance.TryReserveLabor(mission.Data.laborCost, out reason))
-        {
-            RefundMissionCosts(mission.Data);
-            Debug.LogWarning(reason);
-            return;
-        }
-        mission.StartLaborMission();
-        activeMissions.Add(mission);
-        SaveManager.Instance?.AutoSave();
     }
 
     public bool TryStartMapMission(MapMissionContext context, NPCRuntime npc, out string reason)
     {
-        if (npc == null || !CanDispatchOrCancelAutonomous(npc)) { reason = "弟子当前无法执行地图任务"; return false; }
-        if (!WorldMapContentRules.CanStartAction(WorldMapSession.Current, WorldMapSession.Progress, context, out reason))
-            return false;
-        TryCancelAutonomousMission(npc, out _);
-        if (activeMissions.Any(item => item?.MapContext != null &&
-            (item.State == MissionState.Active || item.State == MissionState.WaitingNode || item.State == MissionState.AwaitingReward) &&
-            item.MapContext.actionType == context.actionType &&
-            item.MapContext.targetCellIndex == context.targetCellIndex &&
-            string.Equals(item.MapContext.targetSiteId, context.targetSiteId, StringComparison.Ordinal)))
-        { reason = "该地图行动已经在进行"; return false; }
-        string templateId = TemplateIdFor(context.actionType);
-        Mission mission = CreateMission(templateId);
-        if (mission == null) { reason = "地图任务模板不存在"; return false; }
-        mission.ConfigureMapMission(context, WorldMapContentRules.CreateReward(WorldMapSession.Current, context));
-        mission.StartMission(npc);
-        activeMissions.Add(mission);
-        EventManager.Instance?.TryTriggerSource(EventSource.MissionStart, npc);
-        SaveManager.Instance?.AutoSave();
-        reason = null;
+        if (context == null) { reason = "地图目标无效"; return false; }
+        MissionData data = GetMissionData(TemplateIdFor(context.actionType));
+        return TrySubmitMission(data, npc, ActionDecisionContext.ForPlayer(), context, out _, out reason);
+    }
+
+    public Mission TryStartAutonomousMission(ActionDefinition action, NPCRuntime npc, out string reason) =>
+        TryStartAutonomousMission(action, npc, TimeManager.Instance?.CurrentDay ?? 0, out reason);
+
+    internal Mission TryStartAutonomousMission(ActionDefinition action, NPCRuntime npc, int day, out string reason)
+    {
+        IdentityDefinition identity = DiscipleAIConfigLoader.Load().Identities.FirstOrDefault(item => item != null && item.autonomyEnabled);
+        ActionAvailability eligibility = ActionAvailabilityRules.QueryAction(npc, identity, action,
+            new ActionEvaluationContext { CurrentDay = day, ExecutionKind = ActionExecutionKind.AutonomousMission });
+        if (!eligibility.CanExecute) { reason = eligibility.Reason; return null; }
+        return TrySubmitMission(GetMissionData(action.missionId), npc, ActionDecisionContext.ForAutonomous(day),
+            null, out Mission mission, out reason) ? mission : null;
+    }
+
+    public bool TryStartStoryMission(MissionData data, NPCRuntime npc, out string reason) =>
+        TrySubmitMission(data, npc, ActionDecisionContext.ForStory(), null, out _, out reason);
+
+    private bool submittingMission;
+    public bool IsSubmittingMission => submittingMission;
+    private Mission resolvingOutcome;
+    private Mission resolvingNode;
+    private bool outcomeInventoryCommitted;
+    public bool IsResolvingOutcome => resolvingOutcome != null || resolvingNode != null;
+
+    internal bool TryBeginNodeResolution(Mission mission)
+    {
+        if (mission == null || IsSubmittingMission || IsResolvingOutcome) return false;
+        resolvingNode = mission;
         return true;
     }
 
+    internal void EndNodeResolution(Mission mission)
+    {
+        if (resolvingNode == mission) resolvingNode = null;
+    }
 
-    /// <summary>
-    /// 任务完成判断
-    /// </summary>
+    private bool TrySubmitMission(MissionData data, NPCRuntime npc, ActionDecisionContext context,
+        MapMissionContext mapContext, out Mission submitted, out string reason)
+    {
+        submitted = null;
+        if (submittingMission || IsResolvingOutcome) { reason = "正在处理任务，请稍后再试"; return false; }
+        if (NPCManager.Instance == null && npc != null) { reason = "弟子系统未初始化"; return false; }
+        ActionAvailability availability = mapContext == null
+            ? ActionAvailabilityRules.QueryMission(data, npc, context)
+            : ActionAvailabilityRules.QueryMap(mapContext, npc, context);
+        if (!availability.CanExecute) { reason = availability.Reason; return false; }
+        // 构建任务及目标奖励不改变旧行动，配置错误仍在提交段外失败。
+        Mission mission = new Mission(data);
+        if (mapContext != null)
+            mission.ConfigureMapMission(mapContext, WorldMapContentRules.CreateReward(WorldMapSession.Current, mapContext));
+        availability = mapContext == null ? ActionAvailabilityRules.QueryMission(data, npc, context)
+            : ActionAvailabilityRules.QueryMap(mapContext, npc, context);
+        if (!availability.CanExecute) { reason = availability.Reason; return false; }
+        submittingMission = true;
+        try
+        {
+            if (data.laborCost > 0 && !PlayerManager.Instance.TryReserveLabor(data.laborCost, out reason)) return false;
+            if (!TrySpendMissionCosts(data, out reason))
+            {
+                if (data.laborCost > 0) PlayerManager.Instance.ReleaseLabor(data.laborCost);
+                return false;
+            }
+            if (context.Source == ActionRequestSource.Player && npc != null &&
+                !TryCancelAutonomousMissionInternal(npc, false, out reason))
+            {
+                RefundMissionCosts(data);
+                if (data.laborCost > 0) PlayerManager.Instance.ReleaseLabor(data.laborCost);
+                return false;
+            }
+            if (availability.RequiresActor) mission.StartMission(npc);
+            else mission.StartLaborMission();
+            activeMissions.Add(mission);
+            submitted = mission;
+            // 来源事件必须看到完整登记的任务，表现层异常不能打断本次提交的保存。
+            try
+            {
+                if (availability.RequiresActor && context.Source == ActionRequestSource.Autonomous)
+                    EventManager.Instance?.TryTriggerSource(EventSource.MissionStart, npc);
+                else if (availability.RequiresActor && context.Source == ActionRequestSource.Player)
+                    TriggerMissionSource(data, npc, false);
+            }
+            catch (Exception exception) { Debug.LogError($"任务启动通知失败: {exception}"); }
+            reason = null;
+        }
+        finally { submittingMission = false; }
+        SaveManager.Instance?.AutoSave();
+        return true;
+    }
+
     public void EvaluateMission(Mission mission)
     {
+        ResolveMissionOutcome(mission, false);
+    }
+
+    internal void EvaluateMissionAfterNode(Mission mission)
+    {
+        ResolveMissionOutcome(mission, true);
+    }
+
+    private void ResolveMissionOutcome(Mission mission, bool continuingOwnNode)
+    {
+        if (mission == null || IsSubmittingMission || resolvingOutcome != null ||
+            resolvingNode != null && (!continuingOwnNode || resolvingNode != mission)) return;
+        resolvingOutcome = mission;
+        outcomeInventoryCommitted = false;
+        try { EvaluateMissionCore(mission); }
+        catch (Exception)
+        {
+            if (outcomeInventoryCommitted) mission.TerminateAfterPartialEffects("奖励已入库，后续任务处理异常");
+            throw;
+        }
+        finally
+        {
+            resolvingOutcome = null;
+            outcomeInventoryCommitted = false;
+            SaveManager.Instance?.AutoSave();
+        }
+    }
+
+    private void EvaluateMissionCore(Mission mission)
+    {
+        if (mission == null || (mission.State != MissionState.Active && mission.State != MissionState.WaitingNode)) return;
         if (mission.MapContext != null)
         {
             EvaluateMapMission(mission);
@@ -360,16 +416,16 @@ public class MissionManager : MonoBehaviour
 
         if (IsLaborOnlyFoundingAction(data.foundingAction))
         {
-            if (!RewardManager.Instance.CanGiveReward(mission.Reward))
+            // 工期已经结束；待领奖不再占劳力，补领也不能再次释放其他任务的劳力。
+            PlayerManager.Instance.ReleaseLabor(data.laborCost);
+            if (!TryDeliverLaborReward(mission))
             {
                 mission.WaitForReward();
                 RecordResult(mission, MissionState.AwaitingReward);
                 Debug.LogWarning($"Labor mission reward is waiting for warehouse space: {data.name}");
                 return;
             }
-            ApplyFoundingSuccess(data, null);
             mission.CompleteMission();
-            GiveSectReward(mission.Reward);
             RecordResult(mission, MissionState.Completed);
             RemoveMission(mission);
             SaveManager.Instance?.AutoSave();
@@ -393,8 +449,9 @@ public class MissionManager : MonoBehaviour
 
             if (mission.ResultTier == MissionResultTier.Excellent) mission.ApplyExcellentRewardBonus();
             RecordMissionOutcome(npc, data, mission.ResultTier);
+            RecordGrowthApplication(mission);
 
-            if (!RewardManager.Instance.CanGiveReward(mission.Reward))
+            if (!TryDeliverCharacterReward(mission))
             {
                 mission.WaitForReward();
                 NPCManager.Instance.Recover(npc);
@@ -415,10 +472,6 @@ public class MissionManager : MonoBehaviour
 
             NPCManager.Instance.Recover(npc);
 
-            RewardManager.Instance.GiveReward(
-                npc,
-                mission.Reward
-            );
             RecordResult(mission, MissionState.Completed);
             TriggerMissionSource(data, npc, true);
             RemoveMission(mission);
@@ -452,9 +505,10 @@ public class MissionManager : MonoBehaviour
             return;
         }
         ActiveThreatState threat = ExternalThreatRules.GetState();
-        if (threat == null || threat.status == ExternalThreatStatus.Resolved)
+        if (threat == null || (threat.status != ExternalThreatStatus.Scheduled &&
+            threat.status != ExternalThreatStatus.Active))
         {
-            ExperienceRecordRules.Add(npc.Character, TimeManager.Instance == null ? 0 : TimeManager.Instance.CurrentDay,
+            ExperienceRecordRules.Add(npc.Character, ActionDay,
                 ExperienceType.Mission, ExperienceImportance.Major, "mission",
                 "调查青石村威胁时，威胁已被处理。", mission.Data.id);
             mission.CompleteMission();
@@ -463,7 +517,7 @@ public class MissionManager : MonoBehaviour
             return;
         }
         int gain = ExternalThreatRules.AddIntelligence(npc);
-        ExperienceRecordRules.Add(npc.Character, TimeManager.Instance == null ? 0 : TimeManager.Instance.CurrentDay,
+        ExperienceRecordRules.Add(npc.Character, ActionDay,
             ExperienceType.Mission, ExperienceImportance.Major, "mission",
             "深入调查青石村的异动后，掌握了新的威胁线索。", mission.Data.id,
             new[] { ExperienceRecordRules.Value("intelligenceGain", gain) });
@@ -488,17 +542,21 @@ public class MissionManager : MonoBehaviour
             return;
         }
         if (mission.ResultTier == MissionResultTier.Excellent) mission.ApplyExcellentRewardBonus();
-        if (RewardManager.Instance == null || !RewardManager.Instance.CanGiveReward(mission.Reward))
+        RecordGrowthApplication(mission);
+        if (!TryDeliverCharacterReward(mission))
         {
             mission.WaitForReward();
             NPCManager.Instance?.Recover(npc);
             RecordResult(mission, MissionState.AwaitingReward);
             return;
         }
-        RewardManager.Instance.GiveReward(npc, mission.Reward);
-        WorldMapContentRules.CompleteSuccessfulAction(WorldMapSession.Current, WorldMapSession.Progress,
-            mission.MapContext, mission.ResultTier, TimeManager.Instance == null ? 0 : TimeManager.Instance.CurrentDay,
-            out _);
+        if (!WorldMapContentRules.CompleteSuccessfulAction(WorldMapSession.Current, WorldMapSession.Progress,
+            mission.MapContext, mission.ResultTier, ActionDay,
+            out string completionReason))
+        {
+            mission.TerminateAfterPartialEffects($"奖励已入库，地图目标结算失败：{completionReason}");
+            return;
+        }
         RecordMissionOutcome(npc, mission.Data, mission.ResultTier);
         mission.CompleteMission();
         NPCManager.Instance?.Recover(npc);
@@ -539,128 +597,48 @@ public class MissionManager : MonoBehaviour
 
     public bool CanTriggerMission(string missionId, NPCRuntime npc, out string reason)
     {
-        MissionData data = GetMissionData(missionId);
-        if (data == null) { reason = "任务不存在"; return false; }
-        if (npc == null || !CanDispatchOrCancelAutonomous(npc)) { reason = "弟子当前无法执行任务"; return false; }
-        if (PlayerManager.Instance == null || WarehouseManager.Instance == null) { reason = "资源系统尚未初始化"; return false; }
-        if (!IsMissionVisible(data)) { reason = "当前宗门状态未开放该任务"; return false; }
-        if (data.threatMissionKind == ThreatMissionKind.Investigation && ExternalThreatRules.IsInvestigationRunning())
-        { reason = "已有弟子正在调查该威胁"; return false; }
-        if (data.requiresFacility && !PlayerManager.Instance.HasFacility(data.requiredFacility))
-        { reason = "对应宗门功能尚未开放"; return false; }
-        if (!CanStartFoundingAction(data, npc, out reason)) return false;
-        Func<Mission, bool> running = item => item.State == MissionState.Active || item.State == MissionState.WaitingNode;
-        if (data.isFacilityAction)
-        {
-            if (activeMissions.Any(item => running(item) && item.Data.isFacilityAction && item.Data.requiredFacility == data.requiredFacility))
-            { reason = "该设施正在使用"; return false; }
-        }
-        else if (data.isStoryAction)
-        {
-            if (activeMissions.Any(item => running(item) && item.Data.isStoryAction &&
-                !string.IsNullOrEmpty(data.foundingTargetId) && item.Data.foundingTargetId == data.foundingTargetId))
-            { reason = "该剧情行动已经在进行"; return false; }
-        }
-        if (!TryGetMissionCosts(data, out Dictionary<string, int> costs, out reason)) return false;
-        foreach (var cost in costs)
-            if (!WarehouseManager.Instance.HasItem(cost.Key, cost.Value)) { reason = "资源不足"; return false; }
-        reason = null;
-        return true;
+        ActionAvailability result = ActionAvailabilityRules.QueryMission(GetMissionData(missionId), npc,
+            ActionDecisionContext.ForPlayer());
+        reason = result.CanExecute && !result.RequiresActor ? "请通过劳动力任务入口安排" : result.Reason;
+        return result.CanExecute && result.RequiresActor;
     }
 
     public bool CanTriggerLaborMission(string missionId, out string reason)
     {
         MissionData data = GetMissionData(missionId);
-        if (data == null) { reason = "任务不存在"; return false; }
-        if (!IsLaborOnlyFoundingAction(data.foundingAction)) { reason = "该任务不是劳动力任务"; return false; }
-        if (PlayerManager.Instance == null || WarehouseManager.Instance == null) { reason = "资源系统尚未初始化"; return false; }
-        FoundingState state = PlayerManager.Instance.playerData.founding;
-        if (!FoundingRules.HasReachedCave(state)) { reason = "立宗剧情尚未进入该阶段"; return false; }
-        if (state.village == null || state.village.totalLabor - state.village.reservedLabor < data.laborCost)
-        { reason = "可用劳动力不足"; return false; }
-        if (activeMissions.Any(item => (item.State == MissionState.Active || item.State == MissionState.WaitingNode) &&
-            item.Data.foundingAction == data.foundingAction))
-        { reason = "同类劳动力任务已在进行"; return false; }
-        if (!TryGetMissionCosts(data, out Dictionary<string, int> costs, out reason)) return false;
-        foreach (var cost in costs)
-            if (!WarehouseManager.Instance.HasItem(cost.Key, cost.Value)) { reason = "资源不足"; return false; }
-        reason = null;
-        return true;
-    }
-
-    private bool TryGetMissionCosts(MissionData data, out Dictionary<string, int> costs, out string reason)
-    {
-        costs = new Dictionary<string, int>();
-        foreach (ItemReward cost in data.itemCosts ?? new List<ItemReward>())
-        {
-            if (cost == null || string.IsNullOrWhiteSpace(cost.itemId) || cost.count < 0 || !IsKnownItem(cost.itemId))
-            { reason = "任务物品成本无效"; return false; }
-            if (cost.count == 0) continue;
-            long total = (costs.TryGetValue(cost.itemId, out int current) ? current : 0) + (long)cost.count;
-            if (total > int.MaxValue) { reason = "任务物品成本过大"; return false; }
-            costs[cost.itemId] = (int)total;
-        }
-        reason = null;
-        return true;
+        if (data == null || !IsLaborOnlyFoundingAction(data.foundingAction))
+        { reason = "该任务不是劳动力任务"; return false; }
+        ActionAvailability result = ActionAvailabilityRules.QueryMission(data, null, ActionDecisionContext.ForPlayer());
+        reason = result.Reason;
+        return result.CanExecute;
     }
 
     private bool TrySpendMissionCosts(MissionData data, out string reason)
     {
-        if (!TryGetMissionCosts(data, out Dictionary<string, int> costs, out reason)) return false;
-        List<KeyValuePair<string, int>> removed = new List<KeyValuePair<string, int>>();
-        foreach (var cost in costs)
-        {
-            if (WarehouseManager.Instance.RemoveItem(cost.Key, cost.Value)) { removed.Add(cost); continue; }
-            foreach (var rollback in removed) WarehouseManager.Instance.AddItem(rollback.Key, rollback.Value);
-            reason = "资源扣除失败";
-            return false;
-        }
-        reason = null;
-        return true;
+        if (!ActionAvailabilityRules.TryBuildMissionCostOperations(data, out List<InventoryOperation> operations, out reason)) return false;
+        if (operations.Count == 0) return true;
+        if (WarehouseManager.Instance == null) { reason = "仓库系统尚未初始化"; return false; }
+        InventoryBatchResult result = WarehouseManager.Instance.TryApplyBatch(operations);
+        reason = result.Reason;
+        return result.Success;
     }
 
     private void RefundMissionCosts(MissionData data)
     {
-        if (data == null) return;
-        foreach (ItemReward cost in data.itemCosts ?? new List<ItemReward>())
-            if (cost != null && cost.count > 0) WarehouseManager.Instance?.AddItem(cost.itemId, cost.count);
-    }
-
-    private bool CanStartFoundingAction(MissionData data, NPCRuntime npc, out string reason)
-    {
-        if (data.foundingAction == FoundingActionKind.None) { reason = null; return true; }
-        FoundingState state = PlayerManager.Instance.playerData.founding;
-        bool routeAction = data.foundingAction == FoundingActionKind.RouteAlchemy ||
-                           data.foundingAction == FoundingActionKind.RouteForge ||
-                           data.foundingAction == FoundingActionKind.RouteFormation;
-        if (!FoundingRules.HasReachedCave(state))
-        { reason = "立宗剧情尚未进入该阶段"; return false; }
-        if ((data.foundingAction == FoundingActionKind.RepairFacility ||
-             data.foundingAction == FoundingActionKind.BuildRouteFacility) &&
-            npc.Realm < CultivationRealm.QiRefining)
-        { reason = "只有修士可以执行该行动"; return false; }
-
-        if (data.foundingAction == FoundingActionKind.RepairFacility)
-        {
-            if (!Enum.TryParse(data.foundingTargetId, out FacilityType facility)) { reason = "修复目标配置无效"; return false; }
-            if (PlayerManager.Instance.HasFacility(facility)) { reason = "该遗迹已经修复"; return false; }
-        }
-        if (data.foundingAction == FoundingActionKind.BuildRouteFacility)
-        {
-            FoundingTechniqueOption option = FoundingRules.GetTechniqueOption(state.selectedTechniqueId);
-            if (option == null || option.buildMissionId != data.id) { reason = "该设施不属于当前传承路线"; return false; }
-            if (state.inheritancePreparationProgress < FoundingRules.MaxUnderstanding) { reason = "传承整理尚未达到100%"; return false; }
-            if (PlayerManager.Instance.HasFacility(option.unlockFacility)) { reason = "路线设施已经建成"; return false; }
-            if (state.village == null || state.village.totalLabor - state.village.reservedLabor < data.laborCost)
-            { reason = "可用劳动力不足"; return false; }
-        }
-        reason = null;
-        return true;
+        if (!ActionAvailabilityRules.TryBuildMissionCostOperations(data, out List<InventoryOperation> costs, out _) || costs.Count == 0) return;
+        InventoryBatchResult result = WarehouseManager.Instance.TryApplyBatch(
+            costs.Select(cost => new InventoryOperation(cost.ItemId, -cost.CountChange)).ToList());
+        if (!result.Success) Debug.LogError($"任务提交取消后的成本退还失败：{result.Reason}");
     }
 
     private void ApplyFoundingSuccess(MissionData data, NPCRuntime actor)
     {
-        if (data == null || data.foundingAction == FoundingActionKind.None) return;
+        if (data == null) return;
+        // 只由实际奖励交付成功后的完成/补领路径调用，随任务终态一起保存。
+        if (data.inheritancePreparationReward > 0)
+            PlayerManager.Instance.AddInheritancePreparation(
+                Math.Min(data.inheritancePreparationReward, FoundingRules.MaxUnderstanding), actor);
+        if (data.foundingAction == FoundingActionKind.None) return;
         switch (data.foundingAction)
         {
             case FoundingActionKind.RepairFacility:
@@ -683,7 +661,6 @@ public class MissionManager : MonoBehaviour
             case FoundingActionKind.LaborGather:
             case FoundingActionKind.LaborBuild:
             case FoundingActionKind.LaborCultivate:
-                PlayerManager.Instance.ReleaseLabor(data.laborCost);
                 break;
             case FoundingActionKind.RouteFormation:
                 EventManager.Instance?.TryEnqueueEventById("founding_formation_action", actor);
@@ -702,19 +679,7 @@ public class MissionManager : MonoBehaviour
             EventManager.Instance.TryTriggerSource(completed ? EventSource.MissionComplete : EventSource.MissionStart, actor);
     }
 
-    private static bool IsKnownItem(string itemId)
-    {
-        if (ItemDatabase.Instance != null) return ItemDatabase.Instance.GetItem(itemId) != null;
-        foreach (TextAsset file in Resources.LoadAll<TextAsset>("Configs/Items"))
-        {
-            try
-            {
-                if (JsonConvert.DeserializeObject<ItemData>(file.text)?.itemId == itemId) return true;
-            }
-            catch (JsonException) { }
-        }
-        return false;
-    }
+    internal static bool IsKnownItem(string itemId) => ItemDatabase.IsKnownItem(itemId);
 
     public IReadOnlyList<Mission> GetActiveMissions()
     {
@@ -723,40 +688,59 @@ public class MissionManager : MonoBehaviour
 
     public bool TryClaimReward(Mission mission, out string reason)
     {
-        if (mission == null || mission.State != MissionState.AwaitingReward) { reason = "任务没有待领取奖励"; return false; }
-        if (!RewardManager.Instance.CanGiveReward(mission.Reward)) { reason = "仓库容量不足"; return false; }
-        bool mapProgressChanged = mission.MapContext != null;
-        if (mapProgressChanged)
+        if (IsSubmittingMission || IsResolvingOutcome) { reason = "正在处理任务，请稍后再试"; return false; }
+        if (mission == null || mission.State != MissionState.AwaitingReward || !activeMissions.Contains(mission))
+        { reason = "任务没有待领取奖励"; return false; }
+        resolvingOutcome = mission;
+        outcomeInventoryCommitted = false;
+        try
         {
-            if (!WorldMapContentRules.CanStartAction(WorldMapSession.Current, WorldMapSession.Progress,
-                    mission.MapContext, out reason)) return false;
-            NPCRuntime actor = mission.AssignedNPC;
-            RewardManager.Instance.GiveReward(actor, mission.Reward);
-            WorldMapContentRules.CompleteSuccessfulAction(WorldMapSession.Current, WorldMapSession.Progress,
-                mission.MapContext, mission.ResultTier, TimeManager.Instance == null ? 0 : TimeManager.Instance.CurrentDay,
-                out _);
-            EventManager.Instance?.TryTriggerSource(EventSource.Exploration, actor);
+            bool mapProgressChanged = mission.MapContext != null;
+            if (mapProgressChanged && !WorldMapContentRules.CanStartAction(WorldMapSession.Current,
+                WorldMapSession.Progress, mission.MapContext, out reason)) return false;
+            bool delivered = IsLaborOnlyFoundingAction(mission.Data.foundingAction)
+                ? TryDeliverLaborReward(mission) : TryDeliverCharacterReward(mission);
+            if (!delivered) { reason = "奖励未能完整入库，请检查仓库"; return false; }
+            if (mapProgressChanged)
+            {
+                if (!WorldMapContentRules.CompleteSuccessfulAction(WorldMapSession.Current, WorldMapSession.Progress,
+                    mission.MapContext, mission.ResultTier, ActionDay, out reason))
+                {
+                    mission.TerminateAfterPartialEffects($"奖励已入库，地图目标结算失败：{reason}");
+                    return false;
+                }
+            }
+            else if (!IsLaborOnlyFoundingAction(mission.Data.foundingAction))
+            {
+                ApplyFoundingSuccess(mission.Data, mission.AssignedNPC);
+                if (mission.Data.missionType == MissionType.Combat)
+                    mission.AssignedNPC?.AddCombatExperience(mission.ResultTier == MissionResultTier.Excellent ? 5 : 3);
+            }
+            RecordGrowthApplication(mission);
+            mission.CompleteMission();
+            RecordResult(mission, MissionState.Completed);
+            if (mapProgressChanged)
+            {
+                EventManager.Instance?.TryTriggerSource(EventSource.Exploration, mission.AssignedNPC);
+                WorldMapSession.NotifyProgressChanged();
+            }
+            else if (!IsLaborOnlyFoundingAction(mission.Data.foundingAction))
+                TriggerMissionSource(mission.Data, mission.AssignedNPC, true);
+            reason = null;
+            return true;
         }
-        else if (IsLaborOnlyFoundingAction(mission.Data.foundingAction))
+        catch (Exception)
         {
-            ApplyFoundingSuccess(mission.Data, null);
-            GiveSectReward(mission.Reward);
+            if (outcomeInventoryCommitted) mission.TerminateAfterPartialEffects("奖励已入库，后续任务处理异常");
+            throw;
         }
-        else
+        finally
         {
-            NPCRuntime npc = mission.AssignedNPC;
-            ApplyFoundingSuccess(mission.Data, npc);
-            RewardManager.Instance.GiveReward(npc, mission.Reward);
-            if (mission.Data.missionType == MissionType.Combat)
-                npc?.AddCombatExperience(mission.ResultTier == MissionResultTier.Excellent ? 5 : 3);
-            TriggerMissionSource(mission.Data, npc, true);
+            bool changed = outcomeInventoryCommitted;
+            resolvingOutcome = null;
+            outcomeInventoryCommitted = false;
+            if (changed) SaveManager.Instance?.AutoSave();
         }
-        mission.CompleteMission();
-        RecordResult(mission, MissionState.Completed);
-        SaveManager.Instance?.AutoSave();
-        if (mapProgressChanged) WorldMapSession.NotifyProgressChanged();
-        reason = null;
-        return true;
     }
 
     public int CancelAwaitingMissionsForCharacter(string characterId)
@@ -817,12 +801,12 @@ public class MissionManager : MonoBehaviour
         }
     }
 
-    private static void RecordMissionOutcome(NPCRuntime npc, MissionData data, MissionResultTier tier)
+    private void RecordMissionOutcome(NPCRuntime npc, MissionData data, MissionResultTier tier)
     {
         if (npc?.Character == null || data == null) return;
         string result = tier == MissionResultTier.Excellent ? "优秀" :
             tier == MissionResultTier.Insufficient ? "能力不足" : "达标";
-        ExperienceRecordRules.Add(npc.Character, TimeManager.Instance == null ? 0 : TimeManager.Instance.CurrentDay,
+        ExperienceRecordRules.Add(npc.Character, ActionDay,
             ExperienceType.Mission, data.isMajorExperience ? ExperienceImportance.Major : ExperienceImportance.Minor,
             "mission", $"{result}：{data.name}", data.id,
             new[] { ExperienceRecordRules.Value("result", result), ExperienceRecordRules.Value("name", data.name) });
@@ -837,25 +821,29 @@ public class MissionManager : MonoBehaviour
             data.id.StartsWith("disciple_ai_", StringComparison.Ordinal);
     }
 
-    public bool CanDispatchOrCancelAutonomous(NPCRuntime npc)
-    {
-        if (npc == null || !npc.Character.IsAlive) return false;
-        if (npc.CanDispatch()) return true;
-        Mission mission = npc.CurrentMission;
-        return mission != null && mission.State == MissionState.Active && IsAutonomousMission(mission.Data) &&
-            (mission.Data.nodes == null || mission.Data.nodes.Count == 0);
-    }
+    public bool CanDispatchOrCancelAutonomous(NPCRuntime npc) =>
+        ActionAvailabilityRules.CanArrange(npc, ActionDecisionContext.ForPlayer());
 
     public bool TryCancelAutonomousMission(NPCRuntime npc, out string reason)
     {
+        if (submittingMission || IsResolvingOutcome) { reason = "正在处理任务，请稍后再试"; return false; }
+        return TryCancelAutonomousMissionInternal(npc, true, out reason);
+    }
+
+    private bool TryCancelAutonomousMissionInternal(NPCRuntime npc, bool save, out string reason)
+    {
         if (npc == null) { reason = "弟子不存在"; return false; }
-        if (npc.CanDispatch()) { reason = null; return true; }
-        Mission mission = npc.CurrentMission;
-        if (mission == null || !mission.CancelAutonomousByPlayer())
-        { reason = "当前行动不能无损中止"; return false; }
-        npc.Character.AddLifeRecord(TimeManager.Instance == null ? 0 : TimeManager.Instance.CurrentDay,
-            "Decision", $"玩家安排中止自由行动：{mission.Data.name}", mission.Data.id);
-        SaveManager.Instance?.AutoSave();
+        var occupation = ActionOccupancyRules.Query(npc, ActionDay,
+            ActionOccupancyRules.Capture(npc, ActionDay));
+        if (occupation.CanDispatch) { reason = null; return true; }
+        Mission oldMission = npc.CurrentMission;
+        if (!occupation.CanCancelAutonomous || oldMission == null || !oldMission.CancelAutonomousByPlayer())
+        {
+            reason = string.IsNullOrWhiteSpace(occupation.Reason) ? "当前行动不能无损中止" : occupation.Reason;
+            return false;
+        }
+        npc.Character.AddLifeRecord(ActionDay, "Decision", $"玩家安排中止自由行动：{oldMission.Data.name}", oldMission.Data.id);
+        if (save) SaveManager.Instance?.AutoSave();
         reason = null;
         return true;
     }
@@ -901,6 +889,17 @@ public class MissionManager : MonoBehaviour
         int cancelled = 0;
         while (village.reservedLabor > village.totalLabor)
         {
+            WorldMapProgressState progress = WorldMapSession.Progress;
+            var clearing = progress?.functionalZones?.Where(zone =>
+                zone?.stage == FunctionalZoneStage.ClearingWithLabor).OrderBy(zone => zone.cellIndex).FirstOrDefault();
+            if (clearing != null)
+            {
+                string name = SectFunctionalZoneRules.DisplayName(WorldMapSession.Current, clearing);
+                if (!SectFunctionalZoneRules.CancelLaborClearing(progress, clearing)) break;
+                TimeManager.Instance?.RecordThreatNotice($"青石村劳力不足，已停工并撤销{name}");
+                cancelled++;
+                continue;
+            }
             Mission target = activeMissions
                 .Where(item => item?.Data != null && item.Data.laborCost > 0 &&
                     (item.State == MissionState.Active || item.State == MissionState.WaitingNode))
@@ -957,30 +956,30 @@ public class MissionManager : MonoBehaviour
     /// </summary>
     public void ProcessDay(int currentDay)
     {
-        //复制列表
-        //避免任务完成后删除导致foreach异常
-        List<Mission> missions =
-            new List<Mission>(
-                activeMissions
-            );
-
-
-
-        foreach (Mission mission in missions)
+        if (processingDay >= 0) return;
+        processingDay = currentDay;
+        try
         {
-            if (mission.Data.isFacilityAction && mission.State == MissionState.Active)
+            // 完成任务会从活动列表移除，使用副本迭代。
+            foreach (Mission mission in new List<Mission>(activeMissions))
             {
-                if (mission.Data.requiredFacility == FacilityType.SecretRealm)
-                    EventManager.Instance?.TryTriggerSource(EventSource.SecretRealm, mission.AssignedNPC);
-                else if (mission.Data.requiredFacility == FacilityType.AlchemyRoom)
-                    EventManager.Instance?.TryTriggerSource(EventSource.Alchemy, mission.AssignedNPC);
+                if (mission.MountainOrder != null)
+                {
+                    if (mission.State == MissionState.Active) MountainOrders.Advance(mission, currentDay);
+                    continue;
+                }
+                if (mission.Data.isFacilityAction && mission.State == MissionState.Active)
+                {
+                    if (mission.Data.requiredFacility == FacilityType.SecretRealm)
+                        EventManager.Instance?.TryTriggerSource(EventSource.SecretRealm, mission.AssignedNPC);
+                    else if (mission.Data.requiredFacility == FacilityType.AlchemyRoom)
+                        EventManager.Instance?.TryTriggerSource(EventSource.Alchemy, mission.AssignedNPC);
+                }
+                mission.PassOneDay();
             }
-            mission.PassOneDay();
-
+            if (!MountainOrders.IsMountain) RefreshDailyCandidates(currentDay);
         }
-
-        RefreshDailyCandidates(currentDay);
-
+        finally { processingDay = -1; }
     }
 
     public IReadOnlyList<string> GetDailyMissionCandidateIds() => dailyMissionCandidateIds.AsReadOnly();
@@ -1005,38 +1004,7 @@ public class MissionManager : MonoBehaviour
         return missionTemplates.Values.Where(IsMissionVisible).OrderBy(data => data.missionType).ThenBy(data => data.id).ToList();
     }
 
-    public bool IsMissionVisible(MissionData data)
-    {
-        if (data == null || !data.isPlayerAssignable || data.missionType == MissionType.WorldEvent) return false;
-        if (data.generatedByMap) return false;
-        if (data.threatMissionKind == ThreatMissionKind.Investigation)
-        {
-            ActiveThreatState threat = ExternalThreatRules.GetState();
-            return threat != null && threat.status == ExternalThreatStatus.Active && threat.intelligence < 100;
-        }
-        FoundingState founding = PlayerManager.Instance?.playerData?.founding;
-        if (data.isStoryAction)
-        {
-            if (!GameFlowPermission.HasReachedCave(founding)) return false;
-            if (data.foundingAction == FoundingActionKind.RepairFacility &&
-                Enum.TryParse(data.foundingTargetId, out FacilityType repaired) &&
-                PlayerManager.Instance.HasFacility(repaired)) return false;
-            if (data.foundingAction == FoundingActionKind.BuildRouteFacility ||
-                data.foundingAction == FoundingActionKind.RouteAlchemy ||
-                data.foundingAction == FoundingActionKind.RouteForge ||
-                data.foundingAction == FoundingActionKind.RouteFormation)
-            {
-                FoundingTechniqueOption option = FoundingRules.GetTechniqueOption(founding.selectedTechniqueId);
-                return option != null && (option.buildMissionId == data.id || option.actionMissionId == data.id);
-            }
-            return true;
-        }
-
-        if (!GameFlowPermission.IsSectEstablished(founding)) return false;
-        int reputation = PlayerManager.Instance == null ? 0 : PlayerManager.Instance.playerData.reputation;
-        return data.missionRank <= FacilityRules.MaxMissionRankForReputation(reputation) &&
-               (!data.requiresFacility || PlayerManager.Instance?.HasFacility(data.requiredFacility) == true);
-    }
+    public bool IsMissionVisible(MissionData data) => ActionAvailabilityRules.IsPlayerVisible(data);
 
     public int MissionCandidateDay => missionCandidateDay;
 
@@ -1090,18 +1058,56 @@ public class MissionManager : MonoBehaviour
 
     }
 
-    private static bool IsLaborOnlyFoundingAction(FoundingActionKind action)
+    internal static bool IsLaborOnlyFoundingAction(FoundingActionKind action)
     {
         return action == FoundingActionKind.LaborGather ||
                action == FoundingActionKind.LaborBuild ||
                action == FoundingActionKind.LaborCultivate;
     }
 
-    private static void GiveSectReward(Reward reward)
+    private bool TryDeliverCharacterReward(Mission mission)
     {
-        if (reward == null) return;
+        if (RewardManager.Instance == null || !RewardManager.Instance.TryGiveReward(mission.AssignedNPC, mission.Reward)) return false;
+        outcomeInventoryCommitted = true;
+        return true;
+    }
+
+    private bool TryDeliverLaborReward(Mission mission)
+    {
+        Reward reward = mission.Reward;
+        WarehouseManager warehouse = WarehouseManager.Instance;
+        if (reward == null || warehouse == null) return false;
+        List<InventoryOperation> operations = new List<InventoryOperation>();
         foreach (ItemReward item in reward.Items ?? new List<ItemReward>())
-            if (item != null && item.count > 0) WarehouseManager.Instance?.AddItem(item.itemId, item.count);
+        {
+            if (item == null || item.count <= 0) return false;
+            operations.Add(new InventoryOperation(item.itemId, item.count));
+        }
+        InventoryBatchResult result = warehouse.TryApplyBatch(operations);
+        if (!result.Success) return false;
+        outcomeInventoryCommitted = true;
+        if (mission.Data.foundingAction == FoundingActionKind.LaborGather &&
+            result.ActualChanges.Any(item => item.itemId == FacilityRules.BasicMaterialId && item.countChange > 0))
+            PlayerManager.Instance?.RecordFirstLaborDelivery(ActionDay);
+        return true;
+    }
+
+    internal void RecordPartialEffectsFailure(Mission mission, string reason)
+    {
+        dailyResults.Add(new MissionDayResult { missionId = mission.Data.id,
+            missionName = $"{mission.Data.name}（效果中断）", state = MissionState.Failed });
+        mission.AssignedNPC?.Character.AddLifeRecord(ActionDay, "Mission",
+            $"{mission.Data.name}效果中断：{reason}；已执行结果保留，不再重试该选项。", mission.Data.id);
+        Debug.LogWarning($"任务效果中断：{mission.Data.id}，{reason}");
+    }
+
+    private void RecordGrowthApplication(Mission mission)
+    {
+        if (mission?.AssignedNPC == null || mission.Data.requiredCombatPower <= 0 ||
+            mission.ResultTier == MissionResultTier.Insufficient) return;
+        PlayerManager.Instance?.RecordFirstGrowthApplied(mission.AssignedNPC.CharacterId,
+            mission.CultivationCombatPowerContribution,
+            ActionDay);
     }
 
 

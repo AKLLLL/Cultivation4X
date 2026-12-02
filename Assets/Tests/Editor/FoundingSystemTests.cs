@@ -15,7 +15,12 @@ public class FoundingSystemTests
         NPCManager.Instance = null;
         MissionManager.Instance = null;
         WarehouseManager.Instance = null;
+        ItemDatabase.Instance = null;
         RewardManager.Instance = null;
+        TimeManager.Instance = null;
+        typeof(EventManager).GetProperty("Instance").SetValue(null, null);
+        typeof(SaveManager).GetProperty("Instance").SetValue(null, null);
+        ExternalThreatRules.ResetForTests();
         FoundingRules.ResetCatalogForTests();
     }
 
@@ -28,7 +33,12 @@ public class FoundingSystemTests
         NPCManager.Instance = null;
         MissionManager.Instance = null;
         WarehouseManager.Instance = null;
+        ItemDatabase.Instance = null;
         RewardManager.Instance = null;
+        TimeManager.Instance = null;
+        typeof(EventManager).GetProperty("Instance").SetValue(null, null);
+        typeof(SaveManager).GetProperty("Instance").SetValue(null, null);
+        ExternalThreatRules.ResetForTests();
         FoundingRules.ResetCatalogForTests();
     }
 
@@ -38,6 +48,9 @@ public class FoundingSystemTests
         List<FounderCandidateData> first = FoundingRules.GenerateCandidates(12345);
         List<FounderCandidateData> second = FoundingRules.GenerateCandidates(12345);
         Assert.AreEqual(10, first.Count);
+        for (int seed = 0; seed < 32; seed++)
+            Assert.AreEqual(1, FoundingRules.GenerateCandidates(seed).Count(candidate =>
+                candidate.initialFeatureId == FoundingRules.HerbApprenticeFeature), $"候选批次 {seed}");
         Assert.AreEqual(10, first.Select(item => item.displayName).Distinct().Count());
         Assert.AreEqual(JsonConvert.SerializeObject(first), JsonConvert.SerializeObject(second));
         Assert.IsTrue(first.Any(item => item.spiritRoot.quality >= SpiritRootQuality.High));
@@ -222,20 +235,159 @@ public class FoundingSystemTests
         Assert.AreEqual(50, player.playerData.founding.village.totalLabor - player.playerData.founding.village.reservedLabor);
     }
 
-    [Test]
-    public void FoundingCompletesOnlyAfterRepairUnderstandingAndRouteFacility()
+    [TestCase(true)]
+    [TestCase(false)]
+    public void FirstStage_AllowsRepairAndDeliveryInEitherOrderAndKeepsCompletionHistory(bool repairFirst)
     {
         PlayerManager player = Add<PlayerManager>("Player");
+        PlayerManager.Instance = player;
         player.InitializeNewFoundingGame(95);
         FoundingState state = player.playerData.founding;
         state.stage = FoundingStage.Cave;
+        state.sectCreated = true;
         state.selectedTechniqueId = "qingmu";
-        state.inheritancePreparationProgress = 100;
-        player.SetFacilityAvailableForStory(FacilityType.AlchemyRoom);
+        state.selectedFounderIds = state.candidates.Take(3).Select(item => item.candidateId).ToList();
+        Assert.IsTrue(ExternalThreatRules.ApplyBeastLairClearance(1));
+        player.AddVillageRelation(50);
+        Assert.IsTrue(player.RecordFirstGrowthApplied(state.selectedFounderIds[0], 1, 3));
         Assert.IsFalse(state.completed);
-        player.SetFacilityAvailableForStory(FacilityType.TrainingRoom);
+        if (repairFirst)
+        {
+            player.SetFacilityAvailableForStory(FacilityType.TrainingRoom);
+            Assert.IsFalse(state.completed, "初始材料修复不能代替村民交付");
+            player.RecordFirstLaborDelivery(4);
+        }
+        else
+        {
+            player.RecordFirstLaborDelivery(4);
+            Assert.IsFalse(state.completed, "材料已经交付也仍需改善修炼条件");
+            player.SetFacilityAvailableForStory(FacilityType.TrainingRoom);
+        }
         Assert.IsTrue(state.completed);
         Assert.AreEqual(FoundingStage.Completed, state.stage);
+        Assert.AreEqual(0, state.inheritancePreparationProgress);
+        Assert.IsFalse(player.HasFacility(FacilityType.AlchemyRoom), "首阶段不会免费开放后续路线");
+        int notifications = 0;
+        player.OnFoundingChanged += () => notifications++;
+        player.EvaluateFoundingCompletion();
+        player.EvaluateFoundingCompletion();
+        Assert.AreEqual(0, notifications, "重复评估不生成重复完成通知");
+        player.AddVillageRelation(-100);
+        player.ChangeVillageLabor(-100);
+        Assert.IsTrue(state.completed);
+        Assert.AreEqual(FoundingStage.Completed, state.stage);
+    }
+
+    [Test]
+    public void FirstStage_OldPreparationAndOptionalRouteCannotReplaceGrowthAndSupplyEvidence()
+    {
+        PlayerManager player = Add<PlayerManager>("Player");
+        PlayerManager.Instance = player;
+        player.InitializeNewFoundingGame(115);
+        FoundingState state = player.playerData.founding;
+        state.stage = FoundingStage.Cave;
+        state.sectCreated = true;
+        state.selectedTechniqueId = "qingmu";
+        state.inheritancePreparationProgress = 100;
+        state.selectedFounderIds = state.candidates.Take(3).Select(item => item.candidateId).ToList();
+        Assert.IsTrue(ExternalThreatRules.ApplyBeastLairClearance(1));
+        player.AddVillageRelation(50);
+        player.SetFacilityAvailableForStory(FacilityType.AlchemyRoom);
+        player.SetFacilityAvailableForStory(FacilityType.Warehouse);
+        player.RecordFirstLaborDelivery(2);
+        Assert.IsFalse(state.completed);
+        player.RecordFirstGrowthApplied(state.selectedFounderIds[0], 2, 3);
+        Assert.IsFalse(state.completed, "其他修复不能代替聚灵阵");
+        player.SetFacilityAvailableForStory(FacilityType.TrainingRoom);
+        Assert.IsTrue(state.completed);
+    }
+
+    [TestCase("qingmu")]
+    [TestCase("chiyang")]
+    [TestCase("taixu")]
+    public void CompletedFirstStage_AllowsInheritancePreparationAndOptionalRouteConstruction(string techniqueId)
+    {
+        PlayerManager.Instance = Add<PlayerManager>("Player");
+        WarehouseManager.Instance = Add<WarehouseManager>("Warehouse");
+        NPCManager.Instance = Add<NPCManager>("NPCs");
+        RewardManager.Instance = Add<RewardManager>("Rewards");
+        MissionManager.Instance = Add<MissionManager>("Missions");
+        PlayerManager player = PlayerManager.Instance;
+        player.InitializeNewFoundingGame(116);
+        FoundingState state = player.playerData.founding;
+        List<FounderCandidateData> selected = state.candidates.Take(3).ToList();
+        Assert.IsTrue(NPCManager.Instance.CreateFounders(selected));
+        state.selectedFounderIds = selected.Select(item => item.candidateId).ToList();
+        state.selectedTechniqueId = techniqueId;
+        state.sectCreated = true;
+        state.stage = FoundingStage.Cave;
+        state.inheritancePreparationProgress = 40;
+        NPCRuntime actor = NPCManager.Instance.GetRuntime(state.selectedFounderIds[0]);
+        ExternalThreatRules.ApplyBeastLairClearance(1);
+        player.AddVillageRelation(50);
+        player.SetFacilityAvailableForStory(FacilityType.TrainingRoom);
+        player.RecordFirstLaborDelivery(2);
+        player.RecordFirstGrowthApplied(actor.CharacterId, 1, 3);
+        Assert.IsTrue(state.completed);
+        MissionManager missions = MissionManager.Instance;
+        missions.LoadMissionsFromJson();
+        FoundingTechniqueOption route = FoundingRules.GetTechniqueOption(techniqueId);
+        Assert.IsFalse(missions.CanTriggerMission(route.buildMissionId, actor, out string reason));
+        StringAssert.Contains("100%", reason);
+        Assert.IsFalse(player.HasFacility(route.unlockFacility));
+
+        // 已有遗迹/事件仍调用这个入口；首阶段完成后增长不能被拦截。
+        player.AddInheritancePreparation(60, actor);
+        Assert.AreEqual(100, state.inheritancePreparationProgress);
+        player.AddInheritancePreparation(20, actor);
+        Assert.AreEqual(100, state.inheritancePreparationProgress);
+        Assert.IsTrue(missions.CanTriggerMission(route.buildMissionId, actor, out reason), reason);
+        missions.TriggerMission(route.buildMissionId, actor);
+        Assert.AreEqual(50, state.village.reservedLabor);
+        for (int day = 4; day < 4 + missions.GetMissionData(route.buildMissionId).needDays; day++)
+            missions.ProcessDay(day);
+        Assert.IsTrue(player.HasFacility(route.unlockFacility));
+        Assert.AreEqual(0, state.village.reservedLabor);
+        Assert.IsTrue(state.completed);
+    }
+
+    [Test]
+    public void VillageHelp_CompletesStageOnlyAfterRestoringLaborAsWellAsRelation()
+    {
+        PlayerManager.Instance = Add<PlayerManager>("Player");
+        WarehouseManager.Instance = Add<WarehouseManager>("Warehouse");
+        NPCManager.Instance = Add<NPCManager>("NPCs");
+        RewardManager.Instance = Add<RewardManager>("Rewards");
+        MissionManager.Instance = Add<MissionManager>("Missions");
+        PlayerManager player = PlayerManager.Instance;
+        player.InitializeNewFoundingGame(117);
+        FoundingState state = player.playerData.founding;
+        List<FounderCandidateData> selected = state.candidates.Take(3).ToList();
+        Assert.IsTrue(NPCManager.Instance.CreateFounders(selected));
+        state.selectedFounderIds = selected.Select(item => item.candidateId).ToList();
+        state.sectCreated = true;
+        state.stage = FoundingStage.Cave;
+        state.externalThreat.status = ExternalThreatStatus.Resolved;
+        state.externalThreat.resolution = new ThreatResolutionRecord { plan = CombatPlanType.RetreatToCave };
+        state.village.relation = 40;
+        state.village.totalLabor = 0;
+        state.village.supportLaborGranted = true;
+        player.SetFacilityAvailableForStory(FacilityType.TrainingRoom);
+        player.RecordFirstLaborDelivery(2);
+        player.RecordFirstGrowthApplied(state.selectedFounderIds[0], 1, 3);
+        Assert.IsFalse(state.completed, "退守Resolved并不代表恢复合作");
+        bool completedWithoutLabor = false;
+        player.OnFoundingChanged += () => completedWithoutLabor |= state.completed && state.village.totalLabor < 10;
+        MissionManager missions = MissionManager.Instance;
+        missions.LoadMissionsFromJson();
+        NPCRuntime actor = NPCManager.Instance.GetRuntime(state.selectedFounderIds[0]);
+        Assert.IsTrue(missions.CanTriggerMission("founding_village_help", actor, out string reason), reason);
+        missions.TriggerMission("founding_village_help", actor);
+        for (int day = 4; day <= 8; day++) missions.ProcessDay(day);
+        Assert.AreEqual(60, state.village.relation);
+        Assert.AreEqual(10, state.village.totalLabor);
+        Assert.IsFalse(completedWithoutLabor);
+        Assert.IsTrue(state.completed, "最后一份劳力恢复后即时完成，无需再空等一天");
     }
 
     [Test]
@@ -315,6 +467,126 @@ public class FoundingSystemTests
         Assert.AreEqual(0, player.playerData.founding.village.reservedLabor);
         Assert.AreEqual(7, warehouse.GetItemCount(FacilityRules.BasicMaterialId));
         Assert.AreEqual(0, missions.GetActiveMissions().Count);
+        Assert.AreEqual(1, player.playerData.founding.firstLaborDeliveryDay);
+    }
+
+    [TestCase("qingmu")]
+    [TestCase("chiyang")]
+    [TestCase("taixu")]
+    public void MinimumFounders_AllTechniquesCanCooperateGatherAndRepair(string techniqueId)
+    {
+        PlayerManager player = Add<PlayerManager>("Player");
+        WarehouseManager warehouse = Add<WarehouseManager>("Warehouse");
+        NPCManager npcs = Add<NPCManager>("NPCs");
+        RewardManager rewards = Add<RewardManager>("Rewards");
+        MissionManager missions = Add<MissionManager>("Missions");
+        PlayerManager.Instance = player;
+        WarehouseManager.Instance = warehouse;
+        NPCManager.Instance = npcs;
+        RewardManager.Instance = rewards;
+        MissionManager.Instance = missions;
+        player.InitializeNewFoundingGame(109);
+        FoundingState state = player.playerData.founding;
+        foreach (FounderCandidateData candidate in state.candidates)
+        {
+            candidate.attack = candidate.intelligence = candidate.agility = candidate.physique = 5;
+            candidate.comprehension = candidate.combatComprehension = 5;
+            candidate.spiritRoot.quality = SpiritRootQuality.Mixed;
+        }
+        Assert.IsTrue(player.ConfirmFounderSelection(state.candidates.Take(3).Select(item => item.candidateId), out string reason), reason);
+        Assert.IsTrue(player.SelectFoundingTechnique(techniqueId, out reason), reason);
+        Assert.IsTrue(player.ConfirmSectFounding("测试宗门", out reason), reason);
+        int site = Cultivation4X.WorldMap.WorldMapSession.Current.cells.First(item => item.isBuildable).index;
+        Assert.IsTrue(player.ConfirmWorldSite(site, out reason), reason);
+        missions.LoadMissionsFromJson();
+        NPCRuntime actor = npcs.GetAllNPC()[0];
+        Assert.AreEqual(50, actor.CombatPower);
+        Assert.AreEqual(-1, state.firstLaborDeliveryDay, "初始材料不是村民交付证据");
+        int day = 0;
+        for (int round = 0; round < 3; round++)
+        {
+            Assert.IsTrue(missions.CanTriggerMission("founding_village_help", actor, out reason), reason);
+            missions.TriggerMission("founding_village_help", actor);
+            for (int work = 0; work < 5; work++) missions.ProcessDay(++day);
+        }
+        Assert.GreaterOrEqual(state.village.relation, 50);
+        Assert.GreaterOrEqual(state.village.totalLabor, 10);
+        Assert.AreEqual(ExternalThreatStatus.None, state.externalThreat.status,
+            "只提高合作关系不能在物资真正交付前排程威胁");
+        Assert.IsTrue(missions.CanTriggerLaborMission("founding_labor_gather", out reason), reason);
+        missions.TriggerLaborMission("founding_labor_gather");
+        for (int work = 0; work < 3; work++) missions.ProcessDay(++day);
+        Assert.AreEqual(18, state.firstLaborDeliveryDay);
+        Assert.AreEqual(ExternalThreatStatus.Scheduled, state.externalThreat.status);
+        Assert.AreEqual(25, state.externalThreat.scheduledDay, "从实际交付日开始给七日预警");
+        Assert.AreEqual(7, warehouse.GetItemCount(FacilityRules.BasicMaterialId));
+        Assert.AreEqual(0, state.village.reservedLabor);
+        Assert.IsTrue(missions.CanTriggerMission("founding_repair_spirit_array", actor, out reason), reason);
+        missions.TriggerMission("founding_repair_spirit_array", actor);
+        for (int work = 0; work < 3; work++) missions.ProcessDay(++day);
+        Assert.IsTrue(player.HasFacility(FacilityType.TrainingRoom));
+        Assert.AreEqual(5, warehouse.GetItemCount(FacilityRules.BasicMaterialId));
+    }
+
+    [Test]
+    public void LaborDelivery_WaitsForRealWarehouseReceiptAndDoesNotReleaseOtherReservationOnClaim()
+    {
+        ItemDatabase.Instance = Add<ItemDatabase>("Items");
+        InventoryTestCatalog.Register(ItemDatabase.Instance,
+            Enumerable.Range(0, 10).Select(index => "filled_" + index).ToArray());
+        PlayerManager.Instance = Add<PlayerManager>("Player");
+        WarehouseManager.Instance = Add<WarehouseManager>("Warehouse");
+        RewardManager.Instance = Add<RewardManager>("Rewards");
+        MissionManager.Instance = Add<MissionManager>("Missions");
+        TimeManager.Instance = Add<TimeManager>("Time");
+        PlayerManager player = PlayerManager.Instance;
+        WarehouseManager warehouse = WarehouseManager.Instance;
+        MissionManager missions = MissionManager.Instance;
+        player.InitializeNewFoundingGame(110);
+        player.playerData.founding.stage = FoundingStage.Cave;
+        player.AddVillageRelation(50);
+        missions.LoadMissionsFromJson();
+        warehouse.warehouseData.items.Clear();
+        for (int index = 0; index < warehouse.GetCapacity(); index++)
+            warehouse.warehouseData.items.Add(new ItemStack { itemId = "filled_" + index, count = 1 });
+        missions.TriggerLaborMission("founding_labor_gather");
+        Mission waiting = missions.GetActiveMissions().Single();
+        for (int day = 1; day <= 3; day++) missions.ProcessDay(day);
+        Assert.AreEqual(MissionState.AwaitingReward, waiting.State);
+        Assert.AreEqual(-1, player.playerData.founding.firstLaborDeliveryDay);
+        Assert.AreEqual(0, player.playerData.founding.village.reservedLabor);
+        Assert.AreEqual(ExternalThreatStatus.None, player.playerData.founding.externalThreat.status);
+        Assert.IsFalse(missions.TryClaimReward(waiting, out _));
+        missions.EvaluateMission(waiting);
+        Assert.AreEqual(-1, player.playerData.founding.firstLaborDeliveryDay);
+
+        missions.TriggerLaborMission("founding_labor_build");
+        Assert.AreEqual(20, player.playerData.founding.village.reservedLabor);
+        // 使用真正的JSON往返，恢复等待领奖和另一项在途劳力，不触碰用户存档文件。
+        player.playerData = JsonConvert.DeserializeObject<PlayerData>(JsonConvert.SerializeObject(player.playerData));
+        warehouse.warehouseData = JsonConvert.DeserializeObject<WarehouseData>(JsonConvert.SerializeObject(warehouse.warehouseData));
+        List<MissionSaveData> savedMissions = JsonConvert.DeserializeObject<List<MissionSaveData>>(
+            JsonConvert.SerializeObject(missions.GetActiveMissions().Select(mission => mission.ToSaveData()).ToList()));
+        missions.RestoreMissions(savedMissions);
+        player.ReconcileReservedLabor(missions.GetActiveMissions());
+        waiting = missions.GetActiveMissions().Single(mission => mission.Data.id == "founding_labor_gather");
+        Assert.AreEqual(MissionState.AwaitingReward, waiting.State);
+        Assert.AreEqual(-1, player.playerData.founding.firstLaborDeliveryDay);
+        Assert.AreEqual(20, player.playerData.founding.village.reservedLabor,
+            "恢复时仅在途地基任务占劳力，已完工采集不重新占用");
+        Assert.AreEqual(5, missions.GetActiveMissions().Single(mission => mission.Data.id == "founding_labor_build").RemainingDays);
+        warehouse.RemoveItem("filled_0", 1);
+        TimeManager.Instance.RestoreDay(8);
+        Assert.IsTrue(missions.TryClaimReward(waiting, out string reason), reason);
+        Assert.AreEqual(9, player.playerData.founding.firstLaborDeliveryDay, "补领记录当前未结算日");
+        Assert.AreEqual(16, player.playerData.founding.externalThreat.scheduledDay);
+        Assert.AreEqual(2, warehouse.GetItemCount(FacilityRules.BasicMaterialId));
+        Assert.AreEqual(20, player.playerData.founding.village.reservedLabor);
+        Assert.IsFalse(missions.TryClaimReward(waiting, out _));
+        missions.EvaluateMission(waiting);
+        Assert.AreEqual(2, warehouse.GetItemCount(FacilityRules.BasicMaterialId));
+        Assert.AreEqual(9, player.playerData.founding.firstLaborDeliveryDay);
+        TimeManager.Instance = null;
     }
 
     [Test]

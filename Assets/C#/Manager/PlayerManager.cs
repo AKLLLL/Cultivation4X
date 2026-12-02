@@ -24,10 +24,23 @@ public class PlayerManager : MonoBehaviour
     }
 
     public void InitializeNewFoundingGame(int seed)
+        => InitializeFoundingGame(new MapGenerationSettings { seed = seed });
+
+    internal void InitializeFoundingGame(MapGenerationSettings settings)
     {
-        WorldMap generatedMap = WorldGenerator.Generate(new MapGenerationSettings { seed = seed });
-        WorldMapProgressState initialProgress = new WorldMapProgressState();
-        WorldMapContentRules.EnsureCandidates(generatedMap, initialProgress);
+        int seed = settings.seed;
+        WorldMap generatedMap;
+        WorldMapProgressState initialProgress;
+        for (int attempt = 0; ; attempt++)
+        {
+            generatedMap = WorldGenerator.Generate(settings);
+            initialProgress = new WorldMapProgressState();
+            WorldMapContentRules.EnsureCandidates(generatedMap, initialProgress);
+            if (!settings.IsSectOpening || generatedMap.cells.Any(cell =>
+                    WorldLocationRules.CanFoundFlatSect(generatedMap, initialProgress, cell.index))) break;
+            if (attempt >= 3) throw new InvalidOperationException("连续四次生成均无可踏勘的宗门驻地");
+            settings = MapGenerationSettings.ForSectOpening(unchecked(settings.seed + 1));
+        }
         WorldMapSession.Set(generatedMap, initialProgress);
         playerData = new PlayerData
         {
@@ -41,14 +54,14 @@ public class PlayerManager : MonoBehaviour
                 completed = false,
                 stage = FoundingStage.CandidateSelection,
                 candidateSeed = seed,
-                worldSeed = seed,
+                worldSeed = generatedMap.generationSettings.seed,
                 selectedWorldCellIndex = -1,
                 candidates = FoundingRules.GenerateCandidates(seed),
                 selectedFounderIds = new List<string>(),
                 village = new VillageState()
             }
         };
-        OnFoundingChanged?.Invoke();
+        NotifyFoundingChanged();
     }
 
     public bool ConfirmFounderSelection(IEnumerable<string> candidateIds, out string reason)
@@ -63,7 +76,7 @@ public class PlayerManager : MonoBehaviour
         state.selectedFounderIds = ids;
         state.stage = FoundingStage.TechniqueSelection;
         reason = null;
-        OnFoundingChanged?.Invoke();
+        NotifyFoundingChanged();
         SaveManager.Instance?.AutoSave();
         return true;
     }
@@ -77,7 +90,7 @@ public class PlayerManager : MonoBehaviour
         EnsureFoundingTechniqueGranted(state);
         state.stage = FoundingStage.SectConfirmation;
         reason = null;
-        OnFoundingChanged?.Invoke();
+        NotifyFoundingChanged();
         SaveManager.Instance?.AutoSave();
         return true;
     }
@@ -108,7 +121,7 @@ public class PlayerManager : MonoBehaviour
         state.selectedWorldCellIndex = -1;
         state.stage = FoundingStage.WorldSelection;
         reason = null;
-        OnFoundingChanged?.Invoke();
+        NotifyFoundingChanged();
         SaveManager.Instance?.AutoSave();
         return true;
     }
@@ -146,14 +159,13 @@ public class PlayerManager : MonoBehaviour
         }
         else playerData.availableFacilities.Remove(facility);
         EvaluateFoundingCompletion();
-        OnFoundingChanged?.Invoke();
+        NotifyFoundingChanged();
     }
 
     public void ProcessIdleFounderDay(NPCRuntime npc)
     {
         FoundingState state = playerData.founding;
-        if (npc == null || state == null || GameFlowPermission.IsFoundingDevelopmentComplete(state) ||
-            state.stage != FoundingStage.Cave ||
+        if (npc == null || state == null || !FoundingRules.HasReachedCave(state) ||
             state.inheritancePreparationProgress >= FoundingRules.MaxUnderstanding ||
             !state.selectedFounderIds.Contains(npc.CharacterId)) return;
 
@@ -165,7 +177,7 @@ public class PlayerManager : MonoBehaviour
     public void AddInheritancePreparation(int amount, NPCRuntime actor = null)
     {
         FoundingState state = playerData.founding;
-        if (state == null || GameFlowPermission.IsFoundingDevelopmentComplete(state) || amount <= 0) return;
+        if (state == null || amount <= 0) return;
         state.inheritancePreparationProgress = Mathf.Clamp(state.inheritancePreparationProgress + amount, 0, FoundingRules.MaxUnderstanding);
         if (state.inheritancePreparationProgress >= FoundingRules.TechniqueMilestone && !state.techniqueMilestoneQueued)
         {
@@ -175,7 +187,7 @@ public class PlayerManager : MonoBehaviour
                 state.techniqueMilestoneQueued = true;
         }
         EvaluateFoundingCompletion();
-        OnFoundingChanged?.Invoke();
+        NotifyFoundingChanged();
     }
 
     public bool LearnTechnique(NPCRuntime npc, string techniqueId, bool setAsMain, bool bypassRequirements = false)
@@ -273,8 +285,9 @@ public class PlayerManager : MonoBehaviour
         if (village.relation >= FoundingRules.VillageFamiliarRelation && !village.milestoneEventQueued && EventManager.Instance != null &&
             EventManager.Instance.TryEnqueueEventById("founding_village_milestone", actor))
             village.milestoneEventQueued = true;
-        ExternalThreatRules.TryScheduleFromRelation(TimeManager.Instance == null ? 0 : TimeManager.Instance.CurrentDay);
-        OnFoundingChanged?.Invoke();
+        ExternalThreatRules.TryScheduleFromRelation(TimeManager.Instance?.SettlementDay ?? 1);
+        EvaluateFoundingCompletion();
+        NotifyFoundingChanged();
     }
 
     public bool ConfirmWorldSite(int cellIndex, out string reason)
@@ -303,7 +316,20 @@ public class PlayerManager : MonoBehaviour
             (progress?.influenceSources?.Count ?? 0) != 0 || (progress?.cellInfluences?.Count ?? 0) != 0)
         { reason = "宗门驻地已经建立"; return false; }
 
-        state.selectedWorldCellIndex = cellIndex;
+        if (map.generationSettings.singleMountain && !MountainOrders.CanFound(map, progress, cellIndex))
+        { reason = "村中心周围需留出三个可用邻格，用于建房、开田和种花"; return false; }
+        bool sectOpening = map.generationSettings.IsSectOpening;
+        WarehouseManager warehouse = WarehouseManager.Instance;
+        InventoryOperation[] startingHerb = null;
+        if (sectOpening)
+        {
+            if (!WorldLocationRules.CanFoundFlatSect(map, progress, cellIndex))
+            { reason = "此处附近未能同时安排村庄、灵泉和可耕空地"; return false; }
+            if (warehouse == null) { reason = "仓库尚未初始化"; return false; }
+            startingHerb = new[] { new InventoryOperation(NingluStock.ItemId, 1) };
+            InventoryBatchResult preview = warehouse.PreviewBatch(startingHerb);
+            if (!preview.Success) { reason = preview.Reason; return false; }
+        }
         MapSiteData sectBase = new MapSiteData
         {
             siteId = WorldMapProgressRules.PlayerSectBaseId,
@@ -320,6 +346,7 @@ public class PlayerManager : MonoBehaviour
         };
         if (!WorldMapContentRules.TryPrepareSectBasePlacement(map, progress, cellIndex, out reason))
             return false;
+        state.selectedWorldCellIndex = cellIndex;
         InfluenceSourceData sectBaseSource = new InfluenceSourceData
         {
             sourceId = sectBase.siteId,
@@ -348,24 +375,46 @@ public class PlayerManager : MonoBehaviour
         WorldMapContentRules.RefreshHints(map, updatedProgress);
         ResourceEcologyRules.EnsureRuntime(map, updatedProgress);
         // 宗门建立后，在影响范围内生成青石村 WorldLocation，并把宗门自身也注册为世界地点。
-        WorldLocationRules.CreateStarterVillage(map, cellIndex, updatedProgress);
+        if (!map.generationSettings.singleMountain)
+            WorldLocationRules.CreateStarterVillage(map, cellIndex, updatedProgress);
         WorldLocationRules.CreatePlayerSect(map, cellIndex, sectName);
         // 只把已发现内容同步为 WorldLocation 门面；Hidden/Hinted 保持纯 MapSiteData。
         WorldLocationRules.SynchronizeFromMapSites(map, updatedProgress);
 
+        if (sectOpening)
+        {
+            // 两名开局劳力只用于一般调度。村民合作仍由关系里程碑开放。
+            state.village.totalLabor = SectFunctionalZoneRules.ClearingLabor;
+            // 选址前已为灵泉、青石村与空地预检三个空邻格。地点全部绑定后才挑选踏勘地。
+            int plot = map.GetNeighborIndices(cellIndex).First(index =>
+                WorldLocationRules.IsVacantOpeningPlot(map, updatedProgress, index));
+            if (!updatedProgress.exploredCellIndices.Contains(plot)) updatedProgress.exploredCellIndices.Add(plot);
+            if (!updatedProgress.revealedCellIndices.Contains(plot)) updatedProgress.revealedCellIndices.Add(plot);
+            InventoryBatchResult grant = warehouse.TryApplyBatchSilently(startingHerb);
+            if (!grant.Success) throw new InvalidOperationException(grant.Reason);
+        }
         playerData.sectId = WorldMapProgressRules.PlayerSectOwnerId;
         playerData.sectName = sectName;
         playerData.foundedDay = TimeManager.Instance == null ? 0 : TimeManager.Instance.CurrentDay;
         playerData.influenceRadius = 2;
-        SetFacilityAvailableForStory(FacilityType.MissionHall);
         // 宗门在选址确认时即真实成立；stage 只是后续流程状态。
         state.sectCreated = true;
         state.stage = FoundingStage.Cave;
+        if (map.generationSettings.singleMountain)
+        {
+            state.village.displayName = sectName;
+            foreach (string id in state.selectedFounderIds)
+                NPCManager.Instance.GetRuntime(id).Character.mountainCellIndex = cellIndex;
+            VillageEconomyRules.Initialize(state, cellIndex, playerData.foundedDay);
+            MountainThreatRules.Initialize(map, updatedProgress, state, playerData.foundedDay);
+        }
         WorldMapSession.Set(map, updatedProgress);
+        SetFacilityAvailableForStory(FacilityType.MissionHall);
+        if (sectOpening) warehouse.PublishInventoryChanged();
         // 建宗同时替换地图进度；显式通知地图表现层立即重绘影响力覆盖。
         WorldMapSession.NotifyProgressChanged();
         reason = null;
-        OnFoundingChanged?.Invoke();
+        NotifyFoundingChanged();
         SaveManager.Instance?.AutoSave();
         return true;
     }
@@ -376,7 +425,7 @@ public class PlayerManager : MonoBehaviour
         if (village == null || amount == 0) return 0;
         int before = village.population;
         village.population = Mathf.Max(0, village.population + amount);
-        OnFoundingChanged?.Invoke();
+        NotifyFoundingChanged();
         return village.population - before;
     }
 
@@ -386,11 +435,53 @@ public class PlayerManager : MonoBehaviour
         if (village == null || amount == 0) return 0;
         int before = village.totalLabor;
         village.totalLabor = Mathf.Clamp(village.totalLabor + amount, 0, Mathf.Max(0, maximum));
-        OnFoundingChanged?.Invoke();
+        if (WorldMapSession.Current?.generationSettings?.IsSectOpening == true &&
+            village.reservedLabor > village.totalLabor)
+            MissionManager.Instance?.CancelLaborMissionsUntilValid();
+        EvaluateFoundingCompletion();
+        NotifyFoundingChanged();
         return village.totalLabor - before;
     }
 
-    public void NotifyFoundingChanged() => OnFoundingChanged?.Invoke();
+    public void NotifyFoundingChanged()
+    {
+        Action listeners = OnFoundingChanged;
+        if (listeners == null) return;
+        foreach (Action listener in listeners.GetInvocationList())
+        {
+            try { listener(); }
+            catch (Exception exception)
+            {
+                Debug.LogWarning("宗门界面刷新失败，宗门状态已保留: " + exception.Message);
+            }
+        }
+    }
+
+    /// <summary>仅由已确认的村民采集入库结果调用，余额和奖励尝试不构成交付证据。</summary>
+    public bool RecordFirstLaborDelivery(int day)
+    {
+        FoundingState state = playerData?.founding;
+        if (state == null || day < 0 || state.firstLaborDeliveryDay >= 0) return false;
+        state.firstLaborDeliveryDay = day;
+        ExternalThreatRules.TryScheduleFromRelation(day);
+        EvaluateFoundingCompletion();
+        NotifyFoundingChanged();
+        return true;
+    }
+
+    /// <summary>消费实际成功行动的能力证据；保存稳定ID，角色后续离世不抹去历史。</summary>
+    public bool RecordFirstGrowthApplied(string characterId, int cultivationContribution, int day)
+    {
+        FoundingState state = playerData?.founding;
+        if (state == null || day < 0 || cultivationContribution <= 0 ||
+            state.firstGrowthAppliedDay >= 0 || string.IsNullOrWhiteSpace(characterId) ||
+            state.selectedFounderIds?.Contains(characterId) != true) return false;
+        state.firstGrowthAppliedDay = day;
+        state.firstGrowthAppliedCharacterId = characterId;
+        EvaluateFoundingCompletion();
+        NotifyFoundingChanged();
+        return true;
+    }
 
     public bool TryReserveLabor(int amount, out string reason)
     {
@@ -399,7 +490,7 @@ public class PlayerManager : MonoBehaviour
         if (village == null || village.totalLabor - village.reservedLabor < amount) { reason = "可用劳动力不足"; return false; }
         village.reservedLabor += amount;
         reason = null;
-        OnFoundingChanged?.Invoke();
+        NotifyFoundingChanged();
         return true;
     }
 
@@ -408,14 +499,16 @@ public class PlayerManager : MonoBehaviour
         VillageState village = playerData.founding?.village;
         if (village == null || amount <= 0) return;
         village.reservedLabor = Mathf.Max(0, village.reservedLabor - amount);
-        OnFoundingChanged?.Invoke();
+        NotifyFoundingChanged();
     }
 
     public void ReconcileReservedLabor(IEnumerable<Mission> activeMissions)
     {
         VillageState village = playerData.founding?.village;
         if (village == null) return;
-        village.reservedLabor = (activeMissions ?? Enumerable.Empty<Mission>())
+        int clearingLabor = WorldMapSession.Progress?.functionalZones?.Count(zone =>
+            zone?.stage == FunctionalZoneStage.ClearingWithLabor) * SectFunctionalZoneRules.ClearingLabor ?? 0;
+        village.reservedLabor = clearingLabor + (activeMissions ?? Enumerable.Empty<Mission>())
             .Where(item => item != null && item.Data != null && item.Data.laborCost > 0 &&
                            (item.State == MissionState.Active || item.State == MissionState.WaitingNode))
             .Sum(item => Mathf.Max(0, item.Data.laborCost));
@@ -426,18 +519,20 @@ public class PlayerManager : MonoBehaviour
 
     public void EvaluateFoundingCompletion()
     {
-        FoundingState state = playerData.founding;
-        if (state == null || GameFlowPermission.IsFoundingDevelopmentComplete(state) ||
-            state.inheritancePreparationProgress < FoundingRules.MaxUnderstanding) return;
-        bool repairedAny = HasFacility(FacilityType.TrainingRoom) ||
-                           HasFacility(FacilityType.Warehouse) ||
-                           HasFacility(FacilityType.ProtectionArray) ||
-                           HasFacility(FacilityType.InheritanceChamber);
-        FoundingTechniqueOption option = FoundingRules.GetTechniqueOption(state.selectedTechniqueId);
-        if (!repairedAny || option == null || !HasFacility(option.unlockFacility)) return;
+        if (MountainOrders.IsMountain) return;
+        FoundingState state = playerData?.founding;
+        // 完成是历史里程碑；后来村庄困难、人物离世或设施变化不重启阶段。
+        if (state == null || GameFlowPermission.IsFoundingDevelopmentComplete(state)) return;
+        if (!state.sectCreated || state.firstLaborDeliveryDay < 0 ||
+            !HasFacility(FacilityType.TrainingRoom) || state.firstGrowthAppliedDay < 0 ||
+            string.IsNullOrWhiteSpace(state.firstGrowthAppliedCharacterId) ||
+            state.selectedFounderIds?.Contains(state.firstGrowthAppliedCharacterId) != true ||
+            state.externalThreat?.status != ExternalThreatStatus.Resolved ||
+            state.village == null || state.village.relation < FoundingRules.VillageSupportRelation ||
+            state.village.totalLabor < 10) return;
         state.completed = true;
         state.stage = FoundingStage.Completed;
-        OnFoundingChanged?.Invoke();
+        NotifyFoundingChanged();
     }
 
 }

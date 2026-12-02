@@ -10,7 +10,8 @@ public enum EventConditionType
     HealthIs,
     HasRelationship,
     MinimumItem,
-    LivingCharacterCount
+    LivingCharacterCount,
+    HasFacility
 }
 
 public enum EventEffectType
